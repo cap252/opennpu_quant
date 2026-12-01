@@ -1,7 +1,8 @@
-"""F01/F02: exercise actual local model execution, persistence and reporting."""
+"""Local runs end to end: execution, saved results, reuse checks and reports."""
 
 import copy
 import csv
+import hashlib
 import json
 import shutil
 import subprocess
@@ -17,8 +18,10 @@ from onnx import helper as h, numpy_helper as n
 from PIL import Image
 import yaml
 
+from opennpu_quant._feeds import feed_digest
 from opennpu_quant._io import atomic_json, read_json, sha256
 from opennpu_quant.configuration import load_config
+from opennpu_quant.models.preprocess import preprocess
 from opennpu_quant.models.spec import ModelSpec
 from opennpu_quant.paths import Paths
 from opennpu_quant.runner import run
@@ -124,6 +127,10 @@ def fixture(root, *, external=False, host=None):
     config["percentiles"]["toy"] = dict(pot=99.9, float=99.9)
     config["calibration"]["samples"]["imagenet"] = 2
     config["conditions"] = {k: config["conditions"][k] for k in ("fp32", "pot_rtn")}
+    # These runs exercise run mechanics with independent tensor statistics, the API
+    # default. Tests of shared quantizer groups set quantizer_sharing themselves.
+    for scheme in config["schemes"].values():
+        scheme.pop("quantizer_sharing", None)
     return paths, config
 
 
@@ -364,11 +371,11 @@ class ResultReliabilityTests(unittest.TestCase):
             check(50.0, 2)
             with (
                 patch(
-                    "opennpu_quant.runner.calibrate",
+                    "opennpu_quant.runner._collect_statistics",
                     side_effect=AssertionError("calibration reused"),
                 ),
                 patch(
-                    "opennpu_quant.runner.quantize",
+                    "opennpu_quant.runner._rtn_from_statistics",
                     side_effect=AssertionError("model reused"),
                 ),
                 patch(
@@ -524,7 +531,7 @@ class ResultReliabilityTests(unittest.TestCase):
             measured = {p: p.read_bytes() for p in output.rglob("result.json")}
             with (
                 patch(
-                    "opennpu_quant.runner.quantize",
+                    "opennpu_quant.runner._rtn_from_statistics",
                     side_effect=AssertionError("unexpected quantization"),
                 ),
                 patch(
@@ -609,7 +616,7 @@ class ResultReliabilityTests(unittest.TestCase):
             proof.write_bytes(b"{broken")
             self.assertEqual("unverified", report(output)["rows"][0]["state"])
 
-    def test_f01_failed_force_does_not_complete_old_quantized_result(self):
+    def test_failed_force_does_not_complete_old_quantized_result(self):
         with tempfile.TemporaryDirectory() as temp:
             paths, config = fixture(Path(temp))
             run(config, paths, formats="csv,json,md")
@@ -623,7 +630,7 @@ class ResultReliabilityTests(unittest.TestCase):
             )
             onnx.save_model(model, network)
             with patch(
-                "opennpu_quant.runner.quantize",
+                "opennpu_quant.runner._rtn_from_statistics",
                 side_effect=RuntimeError("injected failure"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "injected failure"):
@@ -636,7 +643,7 @@ class ResultReliabilityTests(unittest.TestCase):
             self.assertIsNone(row["recovery_pct"])
             self.assertIsNone(summary["mean_recovery"]["pot_rtn"])
 
-    def test_f01_verified_reuse_records_original_attempt_and_evidence(self):
+    def test_verified_reuse_records_original_attempt_and_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             paths, config = fixture(Path(temp))
             run(config, paths, formats="csv,json,md")
@@ -657,7 +664,7 @@ class ResultReliabilityTests(unittest.TestCase):
             self.assertEqual(sha256(target), reused["result_sha256"])
             self.assertEqual(read_json(target)["identity"], reused["identity"])
 
-    def test_f02_external_network_and_host_data_invalidate_completed_result(self):
+    def test_external_network_and_host_data_invalidate_completed_result(self):
         for graph in ("network", "preprocess", "postprocess"):
             with self.subTest(graph=graph), tempfile.TemporaryDirectory() as temp:
                 paths, config = fixture(
@@ -686,9 +693,7 @@ class ResultReliabilityTests(unittest.TestCase):
                 summary = read_json(paths.runs / config["name"] / "summary.json")
                 self.assertFalse(summary["rows"][0]["complete"])
 
-    def test_f02_identical_content_relocation_can_reuse(self):
-        import shutil
-
+    def test_identical_content_relocation_can_reuse(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             paths, config = fixture(root / "original", external=True, host="preprocess")
@@ -735,7 +740,42 @@ class ResultReliabilityTests(unittest.TestCase):
             self.assertIsNone(row["recovery_pct"])
             self.assertEqual("unverified", row["state"])
 
-    def test_f02_effective_input_mapping_invalidates_reuse(self):
+    def test_relocated_images_use_the_local_host_mapping_during_generation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths, config = fixture(root, host="preprocess")
+            directory = paths.models / "toy"
+            # The host adds one; feeding the raw image would produce a different digest.
+            (directory / "preprocess.bin").write_bytes(
+                np.ones((1, 3, 4, 4), np.float32).tobytes()
+            )
+            images = root / "relocated images"
+            (root / "images").rename(images)
+            local = root / "image-paths.yaml"
+            local.write_text(yaml.safe_dump({"datasets": {"imagenet": str(images)}}))
+            paths = Paths.resolve(home=root, local=local)
+            recipe = ModelSpec.load(directory / "recipe.yaml").recipe
+            manifest = read_json(paths.data / "imagenet/manifest.json")
+            expected = hashlib.sha256()
+            for row in manifest["calibration"]:
+                with Image.open(images / row["path"]) as image:
+                    tensor, _ = preprocess(
+                        image, recipe["preprocess"], recipe["input"]["layout"]
+                    )
+                expected.update(feed_digest({"images": tensor + 1}).encode())
+
+            config["conditions"] = {"pot_rtn": config["conditions"]["pot_rtn"]}
+            run(config, paths)
+            state = paths.runs / config["name"] / ".state"
+            (generation,) = (state / ".generated/toy").glob("*/generation.json")
+            self.assertEqual(
+                expected.hexdigest(), read_json(generation)["input_identity"]
+            )
+            result = read_json(state / "toy/pot_rtn/result.json")
+            self.assertTrue(result["full_evaluation"])
+            self.assertEqual(len(manifest["validation"]), result["samples"])
+
+    def test_effective_input_mapping_invalidates_reuse(self):
         with tempfile.TemporaryDirectory() as temp:
             paths, config = fixture(Path(temp), host="preprocess")
             config["conditions"] = {"fp32": {}}
@@ -773,7 +813,7 @@ class ResultReliabilityTests(unittest.TestCase):
             paths, config = fixture(Path(temp))
             with (
                 patch(
-                    "opennpu_quant.runner.quantize",
+                    "opennpu_quant.runner._rtn_from_statistics",
                     side_effect=RuntimeError("injected failure"),
                 ),
                 patch(

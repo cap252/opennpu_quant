@@ -37,7 +37,7 @@ def results(out, config):
 
 
 class RecalibrateTests(unittest.TestCase):
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional AdaRound extra")
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_completed_same_source_recalibrates_and_rebuilds_downstream(self):
         with tempfile.TemporaryDirectory() as temp:
             paths, config = fixture(Path(temp))
@@ -56,9 +56,11 @@ class RecalibrateTests(unittest.TestCase):
             }
             with (
                 patch.object(
-                    runner, "calibrate", wraps=runner.calibrate
+                    runner, "_collect_statistics", wraps=runner._collect_statistics
                 ) as calibration,
-                patch.object(runner, "quantize", wraps=runner.quantize) as quantization,
+                patch.object(
+                    runner, "_rtn_from_statistics", wraps=runner._rtn_from_statistics
+                ) as quantization,
                 patch.object(
                     runner, "apply_adaround", wraps=runner.apply_adaround
                 ) as adaround,
@@ -102,7 +104,9 @@ class RecalibrateTests(unittest.TestCase):
             self.assertTrue(old_dirs.isdisjoint(new_dirs))
             self.assertTrue(all(request["generation"] in p.parts for p in new_dirs))
             with (
-                patch.object(runner, "calibrate", side_effect=AssertionError("reuse")),
+                patch.object(
+                    runner, "_collect_statistics", side_effect=AssertionError("reuse")
+                ),
                 patch.object(runner, "evaluate", side_effect=AssertionError("reuse")),
             ):
                 runner.run(config, paths, formats="csv,json,md")
@@ -140,12 +144,13 @@ class RecalibrateTests(unittest.TestCase):
             )
             self.assertIn("calibration_generation", after["pot_rtn"])
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional AdaRound extra")
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_changed_statistics_drive_new_rtn_adaround_and_evaluation(self):
-        from opennpu_quant.configuration import runtime, scheme_for
+        from opennpu_quant.configuration import runtime, scheme_for_condition
         from opennpu_quant.data.samples import Dataset
         from opennpu_quant.models.bundle import ModelBundle
         from opennpu_quant.models.spec import ModelSpec
+        from opennpu_quant import quantize
         from opennpu_quant.quant.calibration import statistics_identity
         from opennpu_quant.quant.config import AdaroundConfig
         from opennpu_quant.ort.session import create_session
@@ -161,7 +166,7 @@ class RecalibrateTests(unittest.TestCase):
                 for c in config["conditions"]
                 if c != "fp32"
             }
-            collect = runner.calibrate
+            collect = runner._collect_statistics
             collected = []
 
             def changed(*args, **kwargs):
@@ -187,7 +192,7 @@ class RecalibrateTests(unittest.TestCase):
                 collected.append(stats)
                 return stats
 
-            with patch.object(runner, "calibrate", side_effect=changed):
+            with patch.object(runner, "_collect_statistics", side_effect=changed):
                 runner.run(config, paths, recalibrate=True, formats="csv,json,md")
             after = results(out, config)
             self.assertNotEqual(
@@ -204,10 +209,10 @@ class RecalibrateTests(unittest.TestCase):
             for c, policy in config["conditions"].items():
                 if not policy:
                     continue
-                expected = runner.quantize(
+                expected = quantize(
                     bundle.paths["network"],
                     collected[0],
-                    scheme_for(config, "toy", policy["scheme"]),
+                    scheme_for_condition(config, "toy", c),
                     ort=execution,
                 )
                 if policy.get("adaround"):
@@ -274,7 +279,9 @@ class RecalibrateTests(unittest.TestCase):
             self.assertEqual(before["float_rtn"], partial["float_rtn"])
             with (
                 patch.object(
-                    runner, "calibrate", side_effect=AssertionError("saved new stats")
+                    runner,
+                    "_collect_statistics",
+                    side_effect=AssertionError("saved new stats"),
                 ),
                 patch.object(runner, "evaluate", wraps=real) as evaluation,
             ):
@@ -334,12 +341,14 @@ class RecalibrateTests(unittest.TestCase):
             out = paths.runs / config["name"]
             before = results(out, config)
             with patch.object(
-                runner, "calibrate", side_effect=RuntimeError("collector interrupted")
+                runner,
+                "_collect_statistics",
+                side_effect=RuntimeError("collector interrupted"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "collector interrupted"):
                     runner.run(config, paths, recalibrate=True, formats="csv,json,md")
             with patch.object(
-                runner, "calibrate", wraps=runner.calibrate
+                runner, "_collect_statistics", wraps=runner._collect_statistics
             ) as calibration:
                 runner.run(config, paths, formats="csv,json,md")
             self.assertEqual(1, calibration.call_count)
@@ -363,12 +372,14 @@ class RecalibrateTests(unittest.TestCase):
             out = paths.runs / config["name"]
             before = read_json(out / ".state/toy2/pot_rtn/result.json")
             with patch.object(
-                runner, "calibrate", side_effect=RuntimeError("first model interrupted")
+                runner,
+                "_collect_statistics",
+                side_effect=RuntimeError("first model interrupted"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "first model interrupted"):
                     runner.run(config, paths, recalibrate=True, formats="csv,json,md")
             with patch.object(
-                runner, "calibrate", wraps=runner.calibrate
+                runner, "_collect_statistics", wraps=runner._collect_statistics
             ) as calibration:
                 runner.run(config, paths, formats="csv,json,md")
             self.assertEqual(2, calibration.call_count)

@@ -2,6 +2,7 @@
 
 import contextlib
 import sys
+import numpy as np
 from .config import CalibrationConfig
 from ..ort.numerics import histogram_collector
 
@@ -61,7 +62,23 @@ def _histogram_ranges(histograms, method, *, symmetric, percentile, quantized_bi
     with contextlib.redirect_stdout(sys.stderr):
         thresholds = collector.compute_collection_result()
     # ORT appends histogram data after (low, high); only the first two are ranges.
-    return {
-        name: dict(lowest=float(limits[0]), highest=float(limits[1]))
-        for name, limits in thresholds.items()
-    }
+    ranges = {}
+    for name, limits in thresholds.items():
+        low, high = map(float, limits[:2])
+        if low > high:
+            if method != "Percentile":
+                raise ValueError("Inverted histogram threshold: " + name)
+            # ORT takes the left edge of the upper percentile bin. Clipping
+            # to observed extrema can then invert a narrow, one-sided range.
+            # Include that bin's right edge, still excluding outlier bins.
+            row = histograms.rows[name]
+            key = "absolute" if symmetric else "signed"
+            counts = row[key]
+            cdf = np.cumsum(counts, dtype=np.float64) / counts.sum()
+            tail = (100.0 - percentile) / 200.0
+            p = percentile / 100.0 if symmetric else 1.0 - tail
+            edge = float(row[key + "_edges"][np.searchsorted(cdf, p) + 1])
+            low = max(float(row["low"]), -edge) if symmetric else low
+            high = min(float(row["high"]), edge)
+        ranges[name] = dict(lowest=low, highest=high)
+    return ranges

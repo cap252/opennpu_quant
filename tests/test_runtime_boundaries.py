@@ -55,7 +55,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
             value["calibration"] = []
             atomic_json(manifest, value)
             with patch(
-                "opennpu_quant.runner.calibrate",
+                "opennpu_quant.runner._collect_statistics",
                 side_effect=AssertionError("calibration called"),
             ):
                 run(config, paths, formats="csv,json,md")

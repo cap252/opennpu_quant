@@ -8,7 +8,7 @@ from unittest.mock import patch
 import zipfile
 
 from opennpu_quant._io import sha256
-from opennpu_quant.export.download import extract_archive
+from opennpu_quant._download import extract_archive
 from opennpu_quant.export.source_archive import checkout_archive
 
 
@@ -164,6 +164,17 @@ class SourceArchiveTests(unittest.TestCase):
             (backup / source.relative_to(self.folder) / "stray.py").is_file()
         )
         self.assertEqual(recipe["source"]["archive_sha256"], sha256(self.archive))
+
+    def test_explicit_source_name_with_a_dot_uses_its_own_archive(self):
+        recipe = self.archive_recipe()
+        extract_archive(self.archive, self.root / "explicit")
+        explicit = (self.root / "explicit/upstream").rename(
+            self.root / "explicit/upstream-7.0"
+        )
+        Path(f"{explicit}.zip").write_bytes(self.archive.read_bytes())
+        with patch("opennpu_quant.export.source_archive.download") as fetch:
+            self.assertEqual(explicit, checkout_archive(recipe, self.root, explicit))
+        fetch.assert_not_called()
 
     def test_explicit_source_recovery_requires_clean_pinned_source(self):
         recipe = self.archive_recipe()

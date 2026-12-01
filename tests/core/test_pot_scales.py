@@ -78,7 +78,14 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual([2.0**127], pot_candidates(np.finfo(np.float32).max))
 
     def test_asymmetric_zero_clipping_before_int8_conversion(self):
-        for low, high, expected in [(0, 1, -128), (-1, 0, 0), (-100.25, 154.75, -28)]:
+        # -128 + 100.25 = -27.75 and -128 + 100.75 = -27.25 both round to the nearest
+        # integer; truncating either way would give -27 or -28 for both.
+        for low, high, expected in [
+            (0, 1, -128),
+            (-1, 0, 0),
+            (-100.25, 154.75, -28),
+            (-100.75, 154.25, -27),
+        ]:
             base = np.float32((max(high, 0) - min(low, 0)) / 255)
             scale, zero, row = activation_parameters(
                 {"lowest": low, "highest": high}, base, np.int8(0), False, "pot_ceil"

@@ -1,5 +1,6 @@
 """GPU numerical identity without requiring CUDA in CPU CI."""
 
+import importlib.util
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -120,6 +121,7 @@ class GPUEnvironmentTests(unittest.TestCase):
                         None, stats, config=CalibrationConfig(), ort=config
                     )
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_checkpoint_identity_includes_training_numerics(self):
         # Exercise the actual checkpoint gate before training on CPU. Changing
         # only the independently identified training runtime must reject reuse.

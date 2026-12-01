@@ -1,6 +1,6 @@
 from pathlib import Path
 import numpy as np
-from .download import extract_archive
+from .._download import extract_archive
 
 
 def export_model(recipe, weight, feeds, target, scratch):

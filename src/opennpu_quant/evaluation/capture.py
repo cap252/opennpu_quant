@@ -4,16 +4,17 @@ from pathlib import Path
 import json
 import tempfile
 from .._io import atomic_json, read_json, sha256
+from .._validation import check_integer
 
 DEFAULT_RAW_BYTES = 256 * 1024**2
 
 
 def settings(output):
     """Validate bounded capture options and return whether capture is requested."""
-    from ..configuration import _integer
-
-    _integer(output.get("raw_samples", 0), "output.raw_samples", 0)
-    _integer(output.get("raw_max_bytes", DEFAULT_RAW_BYTES), "output.raw_max_bytes", 1)
+    check_integer(output.get("raw_samples", 0), "output.raw_samples", 0)
+    check_integer(
+        output.get("raw_max_bytes", DEFAULT_RAW_BYTES), "output.raw_max_bytes", 1
+    )
     ids = output.get("raw_sample_ids", [])
     if (
         not isinstance(ids, list)

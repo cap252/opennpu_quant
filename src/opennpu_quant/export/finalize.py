@@ -1,13 +1,90 @@
+import copy
 import numpy as np
 import onnx
+from ..graph.folding import describe, fold_into_conv, unfolded
 from ..graph.partition import extract, rename_input
 from ..ort.session import create_session
 from ..ort.config import OrtConfig
 from ..ort.fetch import run_tensors
 from .parity import framework_compare as framework_compare, validate_framework
 
+# onnxsim can expose a rewrite only after another pass removed a node; for example a
+# no-op Reshape between a Conv and its BatchNormalization. Repeat until nothing changes.
+MAX_SIMPLIFY_PASSES = 4
 
-def compare(expected, actual):
+
+def _structure(model):
+    return (
+        tuple((n.op_type, tuple(n.input), tuple(n.output)) for n in model.graph.node),
+        tuple(sorted(t.name for t in model.graph.initializer)),
+    )
+
+
+def _require_folded(network):
+    remaining = unfolded(network)
+    if remaining:
+        raise ValueError(
+            "The network graph keeps operators that NPU kernels fold into Conv: "
+            + describe(remaining)
+            + ". Fold them into the adjacent convolution before export."
+        )
+
+
+def simplify(model, recipe):
+    """Simplify a copy while preserving public inputs and runtime overrides.
+
+    Detach optional-input defaults during each onnxsim call so they cannot be
+    folded as constants; restore their original values only after contract checks.
+    ``mutable_initializer=True`` alone does not prevent onnxsim constant folding.
+    """
+    import onnxsim
+
+    model = copy.deepcopy(model)
+    inputs = [(v.name, v.type.SerializeToString()) for v in model.graph.input]
+    output_types = [(v.name, v.type.tensor_type.elem_type) for v in model.graph.output]
+    input_names = {name for name, _ in inputs}
+    defaults = {
+        t.name: copy.deepcopy(t)
+        for t in model.graph.initializer
+        if t.name in input_names
+    }
+    for passes in range(1, MAX_SIMPLIFY_PASSES + 1):
+        before = _structure(model)
+        constants = [t for t in model.graph.initializer if t.name not in defaults]
+        del model.graph.initializer[:]
+        model.graph.initializer.extend(constants)
+        model, checked = onnxsim.simplify(
+            model,
+            check_n=0,
+            perform_optimization=recipe["export"].get("simplify_optimization", True),
+            skipped_optimizers=recipe["export"].get("skipped_optimizers"),
+            mutable_initializer=True,
+        )
+        if not checked:
+            raise ValueError("onnxsim validation failed")
+        if inputs != [(v.name, v.type.SerializeToString()) for v in model.graph.input]:
+            raise ValueError("onnxsim changed the graph input contract")
+        if output_types != [
+            (v.name, v.type.tensor_type.elem_type) for v in model.graph.output
+        ]:
+            raise ValueError("onnxsim changed the graph output names or dtypes")
+        # There were no defaults in the graph given to onnxsim. Reject invented
+        # defaults before restoration; never hide a changed value by overwriting it.
+        if any(t.name in input_names for t in model.graph.initializer):
+            raise ValueError("onnxsim changed runtime-overridable initializer defaults")
+        model.graph.initializer.extend(defaults.values())
+        if _structure(model) == before:
+            break
+    return model, passes
+
+
+def compare(expected, actual, *, scaled=False):
+    """Max absolute difference per output. Differences above tolerance raise.
+
+    ``scaled`` adds 1e-5 of each output's largest magnitude to the absolute tolerance.
+    Folding into Conv changes float32 rounding in every convolution, and elements near
+    zero of a large-scale output (pixel coordinates) can then exceed a fixed 1e-5.
+    """
     if set(expected) != set(actual):
         raise ValueError("Output names changed")
     result = {}
@@ -17,7 +94,8 @@ def compare(expected, actual):
             raise ValueError("Output shape/dtype changed: " + name)
         if not np.isfinite(a).all() or not np.isfinite(b).all():
             raise ValueError("Nonfinite export output")
-        np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5, err_msg=name)
+        atol = 1e-5 * (max(1.0, float(np.abs(a).max())) if scaled and a.size else 1.0)
+        np.testing.assert_allclose(a, b, rtol=1e-4, atol=atol, err_msg=name)
         result[name] = (
             float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64))))
             if a.size
@@ -37,6 +115,9 @@ def finalize(raw, recipe, feeds, references, destination, *, validation="strict"
         raise ValueError("Unknown export validation mode")
     if not feeds or len(feeds) != len(references):
         raise ValueError("Export requires one framework reference per input fixture")
+    fixed_input = recipe["export"].get("dynamic_spatial") and all(
+        type(d) is int for d in recipe["input"]["shape"]
+    )
     model = onnx.load(raw)
     onnx.checker.check_model(model, full_check=True)
     raw_values = outputs(model, feeds)
@@ -60,16 +141,7 @@ def finalize(raw, recipe, feeds, references, destination, *, validation="strict"
         model, transformations["constants"] = materialize_tensor_constants(model)
     model = onnx.shape_inference.infer_shapes(model, check_type=True)
     if recipe["export"].get("simplify", False):
-        import onnxsim
-
-        model, checked = onnxsim.simplify(
-            model,
-            check_n=0,
-            perform_optimization=recipe["export"].get("simplify_optimization", True),
-            skipped_optimizers=recipe["export"].get("skipped_optimizers"),
-        )
-        if not checked:
-            raise ValueError("onnxsim validation failed")
+        model, transformations["simplify_passes"] = simplify(model, recipe)
     model = onnx.shape_inference.infer_shapes(model, check_type=True)
     values = outputs(model, feeds)
     for check, a, b in zip(checks, raw_values, values, strict=True):
@@ -143,6 +215,25 @@ def finalize(raw, recipe, feeds, references, destination, *, validation="strict"
             parts["postprocess"] = extract(model, ends, final_names)
     if set(parts) != set(recipe["graphs"]):
         raise ValueError("Unexpected host partition topology")
+    # NPU kernels apply BatchNormalization and channel affine constants inside the
+    # convolution, so quantization must see them folded. Fold the network graph only,
+    # and only after the split: the boundary search above reads the exported operators
+    # (the YOLOv7-face split looks for its learned output scales), and host graphs run
+    # as exported. The partition check below compares the folded network's outputs.
+    parts["network"], folded = fold_into_conv(parts["network"])
+    # Always clean the network after splitting and folding. A recipe's `simplify`
+    # switch controls only the optional full-graph pass before the boundary search.
+    # The CPU host graphs are already cut and cannot move across this pass.
+    network_before_simplify = create_session(parts["network"], OrtConfig.cpu())
+    parts["network"], transformations["network_simplify_passes"] = simplify(
+        parts["network"], recipe
+    )
+    # Simplification can expose affine operators previously hidden by a Shape-
+    # computed Reshape. Fold again, then inspect the graph that will be saved.
+    parts["network"], newly_folded = fold_into_conv(parts["network"])
+    if folded or newly_folded:
+        transformations["folded_into_conv"] = folded + newly_folded
+    _require_folded(parts["network"])
     sessions = {k: create_session(v, OrtConfig.cpu()) for k, v in parts.items()}
     for i, feed in enumerate(feeds):
         context = dict(feed)
@@ -152,9 +243,18 @@ def finalize(raw, recipe, feeds, references, destination, *, validation="strict"
             context.update(zip(names, run_tensors(p, names, feed)))
         net = sessions["network"]
         names = [v.name for v in net.get_outputs()]
-        context.update(
-            zip(names, run_tensors(net, names, {"images": context[boundary]}))
+        network_feed = {"images": context[boundary]}
+        network_values = dict(zip(names, run_tensors(net, names, network_feed)))
+        expected_network = dict(
+            zip(names, run_tensors(network_before_simplify, names, network_feed))
         )
+        try:
+            checks[i]["network_simplify"] = compare(expected_network, network_values)
+        except (AssertionError, ValueError) as error:
+            raise ValueError(
+                "Network simplification changed fixture outputs"
+            ) from error
+        context.update(network_values)
         if "postprocess" in sessions:
             p = sessions["postprocess"]
             names = [v.name for v in p.get_outputs()]
@@ -167,8 +267,30 @@ def finalize(raw, recipe, feeds, references, destination, *, validation="strict"
                 )
             )
         checks[i]["partition"] = compare(
-            values[i], {n: context[n] for n in final_names}
+            values[i], {n: context[n] for n in final_names}, scaled=fixed_input
         )
+    if fixed_input:
+        # The trace keeps symbolic spatial axes, so its shape computations stay explicit
+        # operators. Fold them at the recipe's fixed input size before saving.
+        from .fixed_input import check_fixtures, fold
+
+        if "preprocess" in parts:
+            raise ValueError("Fixed-input folding does not support a CPU input graph")
+        traced = parts["network"], parts.get("postprocess")
+        if "calibration" in recipe:
+            # Calibration on source inputs reads the traced network, which keeps its axes.
+            onnx.checker.check_model(traced[0], full_check=True)
+            onnx.save_model(traced[0], destination / recipe["calibration"]["network"])
+        parts["network"], post, record = fold(*traced, recipe["input"]["shape"])
+        # The fold changes no weights, but it is the graph that will be saved.
+        _require_folded(parts["network"])
+        if post is not None:
+            parts["postprocess"] = post
+        record["fixtures_identical"] = check_fixtures(
+            traced, (parts["network"], post), feeds
+        )
+        transformations["fixed_input"] = record
+        ends = [v.name for v in parts["network"].graph.output]
     structure = dict(state="not_checked", purpose="historical_release_comparison")
     for key, part in parts.items():
         onnx.checker.check_model(part, full_check=True)

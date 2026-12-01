@@ -24,7 +24,7 @@ A profile changes only the postprocessing and scoring behavior. Preprocessing, O
 
 The default evaluation profiles for the YOLO models listed above use Torch/Torchvision for CPU postprocessing. `setup.sh` installs the required packages.
 
-To replace a model's Python decoder entirely, use the Python API hook described in [Replace Python postprocessing](api.md#replace-python-postprocessing).
+To replace a model's Python decoder entirely, use the Python API hook described in [Optional: customize postprocessing](api.md#optional-customize-postprocessing).
 
 ## Precedence and local recipes
 
@@ -53,6 +53,6 @@ evaluation:
     yolov5s_seg: yolov5_seg_scaled_coeff_mask_area_v1
 ```
 
-YOLOv7-face clips only the first four face boxes with its default profile. `yolov7_face_clip_all_v1` applies clipping to every face box. `yolov5_seg_scaled_coeff_mask_area_v1` keeps the objectness-scaled mask coefficients in YOLOv5s-seg and changes only the COCO area policy. These alternatives apply to their respective models. Set a supported profile for each model. Before any model runs, the tool validates every model/profile combination and rejects names that are not packaged models, local recipes or, for fixed-model runs, catalog models. An entry for a known model outside the current `--models` selection is accepted and unused. Fixed-model runs also accept an explicit profile override.
+YOLOv7-face clips only the first four face boxes with its default profile. `yolov7_face_clip_all_v1` applies clipping to every face box. `yolov5_seg_scaled_coeff_mask_area_v1` keeps the objectness-scaled mask coefficients in YOLOv5s-seg and changes only the COCO area policy. These alternatives apply to their respective models. Set a supported profile for each model. Before any model runs, the tool validates every model/profile combination and rejects names that are not packaged models, local recipes or, for evaluation configs, catalog models. An entry for a known model outside the current `--models` selection is accepted and unused. Evaluation configs also accept an explicit profile override.
 
 Profiles are part of the stored results and their identities. A profile change does not affect calibration inputs or statistics, so statistics caches remain valid. See [Reuse and caching](run-pipeline.md#reuse-and-caching) for what triggers recomputation.

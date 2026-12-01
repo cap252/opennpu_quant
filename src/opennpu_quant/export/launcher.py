@@ -86,6 +86,7 @@ def export(
         OPENNPU_EXPORT_CACHE=str(cache.resolve()),
         MPLCONFIGDIR=str(cache / "matplotlib"),
         YOLOV5_CONFIG_DIR=str(cache / "yolo"),
+        YOLOV3_CONFIG_DIR=str(cache.resolve() / "yolo"),
         TORCH_HOME=str(paths.weights / "torch"),
     )
     try:

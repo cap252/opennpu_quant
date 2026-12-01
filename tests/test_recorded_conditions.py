@@ -1,5 +1,6 @@
 """Condition-specific recorded percentiles and the generated model reuse boundary."""
 
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -9,7 +10,6 @@ from unittest.mock import patch
 from opennpu_quant._io import read_json
 from opennpu_quant.configuration import (
     load_config,
-    scheme_for,
     scheme_for_condition,
     validate,
     _scheme_key,
@@ -48,8 +48,9 @@ class RecordedConditionTests(unittest.TestCase):
             self.assertEqual(
                 99.99, scheme_for_condition(config, "resnet18", "fit").percentile
             )
-            with self.assertRaisesRegex(ValueError, "Resolve a condition"):
-                scheme_for(config, "resnet18", "pot")
+            # A model without a recorded percentile for this rounding needs one.
+            with self.assertRaisesRegex(ValueError, "percentiles.resnet50.pot"):
+                scheme_for_condition(config, "resnet50", "check")
             config["percentiles"] = {"resnet18": {"pot": 99.9}}
             self.assertEqual(
                 99.9, scheme_for_condition(config, "resnet18", "fit").percentile
@@ -66,6 +67,8 @@ class RecordedConditionTests(unittest.TestCase):
     def test_rtn_cache_is_keyed_by_resolved_policy_not_family(self):
         worker = _ModelRun.__new__(_ModelRun)
         worker.bundle = SimpleNamespace(paths={"network": "graph"})
+        worker._network = object()
+        worker.graphs = {"network": "source"}
         worker.statistics = object()
         worker.calibration_ort = worker.ort = object()
         worker.factory = lambda: iter(())
@@ -76,8 +79,9 @@ class RecordedConditionTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as temp,
             patch(
-                "opennpu_quant.runner.quantize", side_effect=[first, second]
+                "opennpu_quant.runner._rtn_from_statistics", side_effect=[first, second]
             ) as quantize,
+            patch.object(worker, "_collection"),
             patch("opennpu_quant.runner.apply_adaround", return_value=second) as fit,
         ):
             policy = {"scheme": "pot"}
@@ -94,6 +98,7 @@ class RecordedConditionTests(unittest.TestCase):
             self.assertIs(second, worker._quantize(policy, b, "again"))
             self.assertEqual(2, quantize.call_count)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_real_runner_and_failed_report_resolve_the_same_condition(self):
         with tempfile.TemporaryDirectory() as temp:
             paths, config = fixture(Path(temp))

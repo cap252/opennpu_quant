@@ -6,6 +6,7 @@ Layout of a run folder: docs/run-pipeline.md.
 """
 
 import contextlib
+from functools import cached_property
 import gzip
 import hashlib
 import logging
@@ -25,13 +26,26 @@ from .configuration import (
     runtime,
     scheme_for_condition,
 )
-from .models.spec import ModelSpec
+from .models.spec import ModelSpec, calibration_recipe
 from .models.bundle import ModelBundle
 from .models.adapter import ModelEvaluator
 from .data.samples import Dataset, preprocessing_implementation, validation_scope
-from .graph.model import model_identity, save_model
-from .api import calibrate, quantize, apply_adaround
-from .quant.storage import save_statistics, read_statistics, statistics_key
+from .graph.model import load_model, model_identity, save_model
+from .api import apply_adaround
+from .quant.storage import (
+    save_statistics,
+    statistics_key,
+    _open_statistics,
+)
+from .quant.calibration import (
+    _collect_statistics,
+    _observation_plan,
+    _validate_collection,
+    _validate_source,
+    rebind,
+)
+from .quant.adaround import transfer_codes
+from .quant.api import _rtn_from_statistics, _validate_network
 from .quant.config import AdaroundConfig
 from .quant.adaround_cache import ActivationCacheConfig
 from .ort.session import environment, create_session
@@ -210,6 +224,11 @@ def _refresh_reports(directory, formats, table_profile):
     )
 
 
+def evaluated_graphs(graphs):
+    """Graph identities that evaluation reads: the network and its host graphs."""
+    return {k: v for k, v in graphs.items() if k != "calibration"}
+
+
 def _run_model(name, config, paths, out, ort, code, force, status, spec=None):
     job = _ModelRun(name, config, paths, out, ort, code, status, spec=spec)
     settings = read_json(out / "settings.json")
@@ -224,6 +243,9 @@ class _ModelRun:
     Calibration statistics, the calibration input factory and RTN results are shared
     by the model's conditions; statistics are collected only when a condition needs them.
     """
+
+    # The traced network's bundle when calibration.source_inputs lists the model.
+    calibration_bundle = None
 
     def __init__(self, name, config, paths, out, ort, code, status, spec=None):
         self.name, self.config, self.paths, self.out = name, config, paths, out
@@ -252,10 +274,29 @@ class _ModelRun:
         # Bundle location and external-data filenames are not model identity.
         self.graphs = {k: model_identity(v) for k, v in self.bundle.paths.items()}
         self._identify_inputs(config["evaluation"]["limit"])
+        generates = any(config["conditions"].values())
+        # A listed fixed-input model calibrates its traced network on the source
+        # preprocessing, so the fixed input's padding stays out of ranges and AdaRound.
+        # Only quantized conditions read that network, so FP32 runs do not need it.
+        if generates and name in config["calibration"].get("source_inputs", []):
+            self.calibration_bundle = ModelBundle(
+                ModelSpec(calibration_recipe(self.spec.recipe)),
+                {
+                    "network": paths.models
+                    / name
+                    / self.spec.recipe["calibration"]["network"]
+                },
+                manifest=paths.models / name / "model.json",
+            )
+            self.graphs["calibration"] = model_identity(
+                self.calibration_bundle.paths["network"]
+            )
         self.count = self.factory = self.calibration_data = None
-        if any(config["conditions"].values()):
+        if generates:
             self.count = config["calibration"]["samples"][dataset_name]
-            self.factory = self.dataset.feeds(self.bundle, self.count)
+            self.factory = self.dataset.feeds(
+                self.calibration_bundle or self.bundle, self.count
+            )
             self.calibration_data = self.dataset.identity("calibration", self.count)
         self.recalibration_request_path = out / name / "recalibration.json"
         self.recalibration_request = (
@@ -270,6 +311,8 @@ class _ModelRun:
             if self.recalibration_request
             else None
         )
+        self._folding_checked = False
+        self._collections = {}
         self.statistics = None
         self.calibration_ort = None
         self.input_cache = None
@@ -316,16 +359,18 @@ class _ModelRun:
         self.preprocessing_identity = run_identity.preprocessing(
             recipe, self.bundle.mapping, self.graphs.get("preprocess"), implementation
         )
+        # The calibration network and its preprocessing shape generated models only,
+        # so they belong to the generation identity, not to the evaluation identity.
         self.evaluation_identity = (
             run_identity.generation_evaluation(
                 inputs=self.dataset.identity("validation", limit),
                 expected=self.dataset.info.get("expected_samples"),
                 listed=len(self.dataset.rows("validation")),
-                recipe=recipe,
+                recipe={k: v for k, v in recipe.items() if k != "calibration"},
                 profile=self.evaluation_profile,
                 runtime=environment(self.ort),
                 code=self.code,
-                graphs=self.graphs,
+                graphs=evaluated_graphs(self.graphs),
                 mapping=self.bundle.mapping,
                 preprocessing=self.preprocessing_identity,
             )
@@ -337,33 +382,92 @@ class _ModelRun:
         atomic_json(self.out / "status.json", self.status)
 
     def run(self, force):
-        for condition, policy in self.config["conditions"].items():
-            self._run_condition(condition, policy, force)
+        policies = self.config["conditions"]
+        schemes = {c: scheme_for_condition(self.config, self.name, c) for c in policies}
+        # Check stored results in their configured order. Look ahead only until
+        # the first NPU graph that needs generation has passed its folding check.
+        prepared = {}
+        if any(scheme and scheme.placement == "npu" for scheme in schemes.values()):
+            for condition, policy in policies.items():
+                prepared[condition] = self._prepare_condition(
+                    condition, policy, schemes[condition], force
+                )
+                if self._folding_checked:
+                    break
+        for condition, policy in policies.items():
+            scheme = schemes[condition]
+            if condition not in prepared:
+                prepared[condition] = self._prepare_condition(
+                    condition, policy, scheme, force
+                )
+            if prepared[condition] is not None:
+                self._run_condition(
+                    condition, policy, scheme, force, *prepared[condition]
+                )
 
     def _primary_metric(self):
         recipe = self.spec.recipe
         return recipe["metric"]
 
-    def _run_condition(self, condition, policy, force):
+    def _prepare_condition(self, condition, policy, scheme, force):
+        start = time.monotonic()
+        current = self.status["models"][self.name]["conditions"][condition]
+        directory = self.out / self.name / condition
+        try:
+            generation = self._generation_identity(policy, scheme) if policy else None
+            identity = self._identity(condition, policy, generation)
+            pending = self._recalibration_pending()
+            if not force:
+                if not (policy and pending):
+                    restore_evaluation(self.out, self.name, condition, identity)
+                if self._reuse(
+                    directory, condition, identity, policy, current, generation
+                ):
+                    self._save_status()
+                    return None
+            if scheme and scheme.placement == "npu" and not self._folding_checked:
+                if not self._can_read_generated(generation, force):
+                    current.update(state="running", phase="folding")
+                    self._save_status()
+                    self._check_folding()
+                    del current["phase"]
+                    current["state"] = "pending"
+                    self._save_status()
+        except BaseException as error:
+            fail_condition(current, error)
+            raise
+        return generation, identity, time.monotonic() - start
+
+    def _recalibration_pending(self):
+        return bool(
+            self.recalibration_request
+            and self.recalibration_request["state"] == "pending"
+        )
+
+    def _can_read_generated(self, identity, force):
+        return (
+            not force
+            and not self._recalibration_pending()
+            and (
+                self.out / ".generated" / self.name / identity / "complete.json"
+            ).is_file()
+        )
+
+    def _run_condition(
+        self,
+        condition,
+        policy,
+        scheme,
+        force,
+        generation,
+        identity,
+        preparation_seconds,
+    ):
         current = self.status["models"][self.name]["conditions"][condition]
         current["state"] = "running"
         self._save_status()
         start = time.monotonic()
         directory = self.out / self.name / condition
-        scheme = scheme_for_condition(self.config, self.name, condition)
-        generation = self._generation_identity(policy, scheme) if policy else None
-        identity = self._identity(condition, policy, generation)
-        if not force and not (
-            policy
-            and self.recalibration_request
-            and self.recalibration_request["state"] == "pending"
-        ):
-            restore_evaluation(self.out, self.name, condition, identity)
-        if not force and self._reuse(
-            directory, condition, identity, policy, current, generation
-        ):
-            self._save_status()
-            return
         result = audit = None
         self.generation_record = self.generated_path = self.model_generation = None
         if policy:
@@ -387,7 +491,9 @@ class _ModelRun:
             )
         record = self._record(condition, policy, scheme, identity, values, result)
         record.update(
-            runtime_audit=audit, elapsed_s=time.monotonic() - start, finished_at=now()
+            runtime_audit=audit,
+            elapsed_s=preparation_seconds + (time.monotonic() - start),
+            finished_at=now(),
         )
         if policy and self.recalibration_generation:
             record["calibration_generation"] = self.recalibration_generation
@@ -423,12 +529,24 @@ class _ModelRun:
             if policy.get("adaround")
             else None,
             request=self.recalibration_generation,
+            source_inputs=self._source_inputs_identity(),
+        )
+
+    def _source_inputs_identity(self):
+        """Calibration network and source preprocessing of a listed model, else None."""
+        if self.calibration_bundle is None:
+            return None
+        calibration = self.spec.recipe["calibration"]
+        return dict(
+            network=self.graphs["calibration"],
+            recipe=calibration,
+            implementation=preprocessing_implementation(calibration["preprocess"]),
         )
 
     def _identity(self, condition, policy, generation):
         return run_identity.generated_condition(
             code=self.code,
-            graphs=self.graphs,
+            graphs=evaluated_graphs(self.graphs),
             mapping=self.bundle.mapping,
             evaluation=self.evaluation_identity,
             condition=condition,
@@ -472,12 +590,8 @@ class _ModelRun:
         """Reuse or build QDQ, then publish saved models before evaluation."""
         cache = self.out / ".generated" / self.name / identity
         saved = self.config["output"]["save_qdq_models"]
-        pending = (
-            self.recalibration_request is not None
-            and self.recalibration_request["state"] == "pending"
-        )
         reused = None
-        if not force and not pending and (cache / "complete.json").is_file():
+        if self._can_read_generated(identity, force):
             if preprocessing_implementation(self.spec.recipe["preprocess"]) is None:
                 raise ValueError(
                     "Cannot reuse generated models with unidentified custom preprocessing"
@@ -492,7 +606,7 @@ class _ModelRun:
             result, self.generation_record = reused
             self.input_cache = self.generation_record.get("input_cache")
         else:
-            self._collect_statistics(scheme.config().calibration)
+            self._collect_statistics(scheme.config())
             result = self._quantize(policy, scheme, identity)
             if saved:
                 self.generation_record = save_generated(
@@ -504,6 +618,7 @@ class _ModelRun:
                         input_identity=self.statistics.samples_identity,
                         calibration_identity=self.statistics.statistics_identity,
                         input_cache=self.input_cache,
+                        source_inputs=self._source_inputs_identity(),
                     ),
                 )
         retained = saved or reused is not None
@@ -590,16 +705,78 @@ class _ModelRun:
                 return False
         return saved.get("calibration_generation") != self.recalibration_generation
 
+    @cached_property
+    def _network(self):
+        """Own one inferred FP32 snapshot for all generation stages of this model."""
+        from .quant.engine import infer_model
+
+        network = load_model(self.bundle.paths["network"])
+        if model_identity(network) != self.graphs["network"]:
+            raise ValueError("Network changed after the run identity was computed")
+        _validate_network(network)
+        return infer_model(network)
+
+    @cached_property
+    def _calibration_network(self):
+        """The inferred network that calibration reads: the traced one for source inputs."""
+        from .quant.engine import infer_model
+
+        if self.calibration_bundle is None:
+            return self._network
+        network = load_model(self.calibration_bundle.paths["network"])
+        if model_identity(network) != self.graphs["calibration"]:
+            raise ValueError(
+                "Calibration network changed after the run identity was computed"
+            )
+        _validate_network(network)
+        return infer_model(network)
+
+    @property
+    def _calibration_identity(self):
+        return self.graphs.get("calibration", self.graphs["network"])
+
+    def _check_folding(self):
+        from .quant.engine import require_folded
+
+        if not self._folding_checked:
+            require_folded(self._network, "npu")
+            if self.calibration_bundle is not None:
+                require_folded(self._calibration_network, "npu")
+            self._folding_checked = True
+
+    def _collection(self, options, calibration=False):
+        if options.placement == "npu":
+            self._check_folding()
+        # Legacy collects all tensors across policies. Groups additionally depend
+        # on the scope, activation symmetry and scale policy.
+        calibration = calibration and self.calibration_bundle is not None
+        key = (calibration,)
+        if options.quantizer_sharing == "groups":
+            key += (
+                options.scope,
+                options.activation_symmetric,
+                options.activation_scale_policy,
+            )
+        if key not in self._collections:
+            network = self._calibration_network if calibration else self._network
+            self._collections[key] = _observation_plan(network, options)
+        return self._collections[key]
+
     def _collect_statistics(self, options):
         """Collect shared histograms using a validated policy, before range selection."""
-        if self.statistics is not None:
+        collection = self._collection(options, calibration=True)
+        group_plan = collection[2]
+        policy_key = object_hash(group_plan)
+        cached = getattr(self, "_statistics_by_policy", {})
+        if policy_key in cached:
+            self.statistics = cached[policy_key]
             return
         calibration = self.config["calibration"]
         input_policy = calibration.get("input_cache", {})
         if input_policy.get("enabled", False):
             cache_start = time.monotonic()
             self.factory = self.dataset.cached_feeds(
-                self.bundle,
+                self.calibration_bundle or self.bundle,
                 self.count,
                 self.paths.cache / "inputs" / self.name,
                 max_bytes=input_policy.get("max_bytes", DEFAULT_INPUT_CACHE_BYTES),
@@ -631,63 +808,104 @@ class _ModelRun:
             else runtime(self.config, calibration["device"])
         )
         key = statistics_key(
-            self.graphs["network"],
+            self._calibration_identity,
             feed_id,
             calibration["histogram_bins"],
             self.calibration_ort,
+            quantizer_plan=group_plan,
         )
         cache = self.paths.cache / "calibration" / self.name / key
         if self.recalibration_request:
             cache = cache / "requests" / self.recalibration_generation
-        pending = (
-            self.recalibration_request is not None
-            and self.recalibration_request["state"] == "pending"
-        )
-        network = self.bundle.paths["network"]
+        pending = self._recalibration_pending()
         if (cache / "complete.json").exists() and not pending:
-            self.statistics = read_statistics(
-                cache,
-                network,
-                config=options,
-                ort=self.calibration_ort,
-                samples_identity=feed_id,
-            )
+            with _open_statistics(cache) as stats:
+                _validate_source(
+                    stats,
+                    self._calibration_identity,
+                    options.calibration,
+                    self.calibration_ort,
+                    feed_id,
+                )
+                _validate_collection(stats, collection)
+                self.statistics = stats
         else:
-            self.statistics = calibrate(
-                network, self.factory, config=options, ort=self.calibration_ort
+            self.statistics = _collect_statistics(
+                self._calibration_network,
+                self._calibration_identity,
+                collection,
+                self.factory,
+                config=options.calibration,
+                ort=self.calibration_ort,
             )
+            if self.statistics.samples_identity != feed_id:
+                raise ValueError(
+                    "Calibration inputs changed after cache identity was computed; retry with stable inputs"
+                )
             save_statistics(self.statistics, cache)
+        cached[policy_key] = self.statistics
+        self._statistics_by_policy = cached
         if self.recalibration_request:
             identity = self.statistics.statistics_identity
-            if (
-                not pending
-                and self.recalibration_request["statistics_identity"] != identity
-            ):
+            identities = self.recalibration_request.get("statistics_by_policy", {})
+            previous = identities.get(policy_key)
+            if not identities and group_plan is None:
+                previous = self.recalibration_request.get("statistics_identity")
+            if not pending and previous is not None and previous != identity:
                 raise ValueError(
                     "Recalibration statistics changed; request --recalibrate again"
                 )
+            identities[policy_key] = identity
             self.recalibration_request.update(
-                state="completed", statistics_identity=identity
+                state="completed",
+                statistics_identity=identity,
+                statistics_by_policy=identities,
             )
             atomic_json(self.recalibration_request_path, self.recalibration_request)
 
     def _quantize(self, policy, scheme, identity):
-        """RTN result of the resolved policy, then AdaRound when requested."""
-        network = self.bundle.paths["network"]
+        """RTN result of the resolved policy, then AdaRound when requested.
+
+        With source inputs the statistics belong to the calibration network. RTN binds them
+        to the network, and AdaRound runs on the calibration network, whose feeds the network
+        cannot read, before its codes move to the network.
+        """
+        source = self.calibration_bundle is not None
         key = object_hash(scheme.to_dict())
+        options = scheme.config()
         if key not in self.rtn:
-            # Use the collection execution profile to validate encodings, independent of evaluation device.
-            self.rtn[key] = quantize(
-                network, self.statistics, scheme, ort=self.calibration_ort
+            collection = self._collection(options)
+            stats = self.statistics
+            if source:
+                stats = rebind(stats, collection, self.graphs["network"])
+            self.rtn[key] = _rtn_from_statistics(
+                self._network,
+                self.graphs["network"],
+                stats,
+                collection,
+                options,
+                # Validate encodings with the collection's execution profile,
+                # independent of the evaluation device.
+                self.calibration_ort,
             )
         if not policy.get("adaround"):
             return self.rtn[key]
+        base = self.rtn[key]
+        if source:
+            base = _rtn_from_statistics(
+                self._calibration_network,
+                self._calibration_identity,
+                self.statistics,
+                self._collection(options, calibration=True),
+                options,
+                self.calibration_ort,
+            )
         cache = dict(self.config.get("activation_cache", {}))
         enabled = cache.pop("enabled", True)
         checkpoint = self.out / ".generated" / self.name / identity / "adaround"
-        return apply_adaround(
-            network,
-            self.rtn[key],
+        result = apply_adaround(
+            (self.calibration_bundle or self.bundle).paths["network"],
+            base,
             self.factory,
             AdaroundConfig(**self.config["adaround"]),
             ort=self.ort,
@@ -696,6 +914,9 @@ class _ModelRun:
             else checkpoint,
             activation_cache=ActivationCacheConfig(**cache) if enabled else None,
         )
+        if source:
+            result = transfer_codes(self._network, self.rtn[key], base, result)
+        return result
 
     def _evaluate(self, network, directory):
         evaluator = ModelEvaluator(self.bundle, self.dataset)
@@ -774,7 +995,7 @@ class _ModelRun:
             preprocessing_identity=self.preprocessing_identity,
             identity=identity,
             model_identity=self.graphs["network"],
-            graph_identities=self.graphs,
+            graph_identities=self.graphs if policy else evaluated_graphs(self.graphs),
             scheme=scheme.to_dict() if scheme else None,
             calibration_samples=self.count if policy else None,
             calibration_identity=(

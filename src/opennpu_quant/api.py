@@ -9,8 +9,10 @@ def calibrate(model, feeds, *, config=None, ort=None):
         Zero-argument factory returning a fresh iterator of input-name-to-array
         dicts. Both passes must replay identical ordered values; lists, tuples
         and already-created generators are rejected.
-    config : CalibrationConfig, optional
+    config : CalibrationConfig or QuantizationConfig, optional
         Defaults to CalibrationConfig(); histogram_bins controls collection.
+        For quantizer_sharing="groups", pass the same QuantizationConfig used
+        by quantize(): groups and constraints must be planned before collection.
     ort : OrtConfig, optional
         Defaults to CPU. Calibration requires ORT_DISABLE_ALL.
 

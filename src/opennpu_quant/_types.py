@@ -1,3 +1,5 @@
+"""Type aliases of the public quantization functions."""
+
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Union
 

@@ -244,6 +244,70 @@ class PotQuantizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             verify_parameters(changed, q.audit)
 
+    def test_calibration_rejects_a_changed_or_empty_replay(self):
+        # Both passes must read the same samples in the same order: the first pass
+        # sets the histogram ranges that the second pass fills.
+        rows = list(feeds())
+
+        def replay(second):
+            calls = []
+
+            def factory():
+                calls.append(None)
+                return iter(rows if len(calls) == 1 else second)
+
+            return factory
+
+        changed = [dict(x=row["x"] + np.float32(1)) for row in rows]
+        for name, factory in (
+            ("shorter", replay(rows[:-1])),
+            ("longer", replay(rows + rows[:1])),
+            ("reordered", replay(rows[::-1])),
+            ("changed", replay(changed)),
+            ("second pass empty", replay([])),
+        ):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "replay changed"):
+                    calibrate(
+                        toy_model(),
+                        factory,
+                        config=CalibrationConfig(),
+                        ort=OrtConfig.cpu(),
+                    )
+        with self.assertRaisesRegex(ValueError, "yielded no samples"):
+            calibrate(
+                toy_model(),
+                lambda: iter([]),
+                config=CalibrationConfig(),
+                ort=OrtConfig.cpu(),
+            )
+
+    def test_parameter_check_rejects_a_bias_scale_off_its_product(self):
+        from opennpu_quant.quant.parameters import parameter_identity
+
+        q = quantize(
+            toy_model(),
+            feeds,
+            config=QuantizationConfig(
+                activation_scale_policy="pot_ceil", weight_scale_policy="pot_ceil"
+            ),
+            ort=OrtConfig.cpu(),
+        )
+        self.assertTrue(q.audit["scale_audit"]["biases"])
+        changed = onnx.load_from_string(q.model.SerializeToString())
+        nodes = {node.name: node for node in changed.graph.node}
+        row = q.audit["scale_audit"]["biases"][0]
+        scale_name = nodes[row["dq_node"]].input[1]
+        initializer = next(v for v in changed.graph.initializer if v.name == scale_name)
+        # Still a power of two, but no longer activation scale x weight scale.
+        initializer.CopyFrom(
+            n.from_array(n.to_array(initializer) * np.float32(2), initializer.name)
+        )
+        audit = json.loads(json.dumps(q.audit))
+        audit["parameter_identity"] = parameter_identity(changed)
+        with self.assertRaisesRegex(ValueError, "Bias scale must equal"):
+            verify_parameters(changed, audit)
+
     def test_zero_weights_and_unsupported_bias_broadcast(self):
         model = toy_model()
         for initializer in model.graph.initializer:
@@ -433,7 +497,7 @@ class StructuralInputRegressionTests(unittest.TestCase):
                 )
         self.assertEqual(before, model.SerializeToString())
 
-    def test_replaced_initializer_inputs_do_not_become_required(self):
+    def test_overridable_weights_require_explicit_freezing(self):
         model = toy_model()
         model.graph.input.extend(
             [
@@ -441,6 +505,15 @@ class StructuralInputRegressionTests(unittest.TestCase):
                 h.make_tensor_value_info("b", 1, [6]),
             ]
         )
+        with self.assertRaisesRegex(
+            ValueError, "Immutable initializer weight required"
+        ):
+            quantize(
+                model, feeds, config=QuantizationConfig(calibration=CalibrationConfig())
+            )
+        # Legacy exporters may list fixed weights as inputs. The caller must
+        # explicitly freeze those defaults, rather than silently losing overrides.
+        del model.graph.input[1:]
         result = quantize(
             model, feeds, config=QuantizationConfig(calibration=CalibrationConfig())
         )

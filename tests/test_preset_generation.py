@@ -1,7 +1,7 @@
 """Generated presets retain complete settings and the existing policy conversions."""
 
-import ast
 from contextlib import redirect_stdout
+from dataclasses import replace
 import hashlib
 from importlib.resources import files
 import io
@@ -32,6 +32,9 @@ class PresetGenerationTests(unittest.TestCase):
         self.assertEqual(7, len(cnn["conditions"]))
         self.assertEqual(70, len(core["models"]) * len(core["conditions"]))
         self.assertEqual(210, len(cnn["models"]) * len(cnn["conditions"]))
+        # Only cnn30 has a model that calibrates on source inputs.
+        self.assertEqual(["yolov7_face"], cnn["calibration"].pop("source_inputs"))
+        self.assertNotIn("source_inputs", core["calibration"])
         self.assertEqual(
             {
                 k: v
@@ -176,6 +179,9 @@ class PresetGenerationTests(unittest.TestCase):
                             ),
                             activation_scale_policy=row["activation_scale"],
                             weight_scale_policy=row["weight_scale"],
+                            placement=row["placement"],
+                            fuse_activations=row["fuse_activations"],
+                            quantizer_sharing=row["quantizer_sharing"],
                         )
                         scheme = Scheme(
                             **{
@@ -210,7 +216,11 @@ class PresetGenerationTests(unittest.TestCase):
         self.assertEqual(compact, explicit)
         self.assertEqual(compact.scheme(), explicit.scheme())
         self.assertEqual(Scheme().name, explicit.name)
-        self.assertEqual(explicit, QuantizationConfig.from_dict({}))
+        # A stored policy without a placement predates it and used the 1.0.2 placement.
+        self.assertEqual(
+            replace(explicit, placement="independent"),
+            QuantizationConfig.from_dict({}),
+        )
         self.assertEqual(explicit, QuantizationConfig.from_dict(explicit.to_dict()))
         self.assertEqual(Scheme(), Scheme.from_dict(Scheme().to_dict()))
         for method, calibration in (
@@ -278,21 +288,3 @@ class PresetGenerationTests(unittest.TestCase):
             old.model.SerializeToString(), equivalent.model.SerializeToString()
         )
         self.assertNotEqual(old.range_identity, quantize(model, feeds).range_identity)
-
-    def test_runtime_has_no_maintainer_imports(self):
-        root = Path(str(files("opennpu_quant")))
-        self.assertFalse((root / "research.py").exists())
-        for path in root.rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.Import):
-                    modules = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    modules = [node.module or ""]
-                else:
-                    continue
-                for module in modules:
-                    with self.subTest(file=path, module=module):
-                        self.assertNotIn(
-                            module.split(".")[0],
-                            {"tools", "research_records", "build_presets"},
-                        )

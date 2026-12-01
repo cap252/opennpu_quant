@@ -11,7 +11,8 @@ Generation runs, evaluation runs and the command line share one rule:
 """
 
 #: Errors reported as a message instead of a traceback: invalid input, file,
-#: runtime and optional-dependency errors, including every ExecutionError.
+#: runtime and optional-dependency errors, including every ExecutionError and
+#: BudgetError.
 EXPECTED_ERRORS = (OSError, ValueError, RuntimeError, ImportError)
 
 
@@ -27,6 +28,14 @@ class InvalidOutputError(ExecutionError, ValueError):
     """Outputs or metrics are unusable, for example non-finite.
 
     It is also a ValueError, the type these checks raised before.
+    """
+
+
+class BudgetError(RuntimeError, MemoryError):
+    """Data does not fit a configured byte budget or the free disk space.
+
+    It is also a MemoryError, the type these checks raised before. A
+    MemoryError raised by the system still reports its traceback.
     """
 
 

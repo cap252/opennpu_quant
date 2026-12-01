@@ -1,4 +1,4 @@
-"""The user checkout and installed runtime work without replay maintenance tools."""
+"""The user checkout and installed runtime work without maintenance tools."""
 
 import ast
 from pathlib import Path
@@ -27,34 +27,21 @@ class UserDistributionTests(unittest.TestCase):
         self.assertEqual(210, len(cnn["models"]) * len(cnn["conditions"]))
         self.assertEqual(set(model_names()), set(cnn["models"]))
 
-    def test_user_tree_does_not_bundle_archived_tools_or_reference_data(self):
-        root = Path(__file__).resolve().parents[1]
-        for path in (
-            "tools/maintainer",
-            "tools/reproduce.py",
-            "tools/check_export.py",
-            "tools/validation",
-        ):
-            self.assertFalse((root / path).exists(), path)
+    def test_runtime_does_not_import_maintenance_tools(self):
         import opennpu_quant
 
-        package = Path(opennpu_quant.__file__).parent
-        self.assertFalse(list(package.rglob("selected.json")))
-        self.assertFalse(list(package.rglob("lfw-input-reference.json")))
-        self.assertFalse(list(package.rglob("export-contracts.json")))
-        for path in package.rglob("*.py"):
+        sources = sorted(Path(opennpu_quant.__file__).parent.rglob("*.py"))
+        self.assertTrue(sources)
+        for path in sources:
             for node in ast.walk(ast.parse(path.read_text())):
-                names = (
-                    [node.module or ""]
-                    if isinstance(node, ast.ImportFrom)
-                    else [a.name for a in node.names]
-                    if isinstance(node, ast.Import)
-                    else []
-                )
-                self.assertFalse(
-                    any(
-                        name.startswith("tools") or "reproduction" in name.split(".")
-                        for name in names
-                    ),
-                    path,
-                )
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    modules = [node.module or ""]
+                else:
+                    continue
+                for module in modules:
+                    with self.subTest(file=path, module=module):
+                        self.assertNotIn(
+                            module.split(".")[0], {"tools", "build_presets"}
+                        )

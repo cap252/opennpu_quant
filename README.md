@@ -1,8 +1,12 @@
 # opennpu-quant
 
-opennpu-quant turns FP32 ONNX models into INT8 QDQ models, with optional power-of-two scales and AdaRound, and measures their accuracy against FP32. The default `core10` group covers 10 models, and `cnn30` covers 30 across classification, object and face detection, semantic and instance segmentation, and face verification.
+This is the fixed-input side edition, targeting release `v1.1.0-static` and package version `1.1.0+static`. YOLOX, YOLOv7-face and YOLOv5s-seg take 640×640 network inputs, and DeepLabV3-ResNet50 and FCN-ResNet50 take 512×512. Other model inputs are unchanged. A SiLU stays whole under every placement and sharing setting, with Q/DQ on its input and output only. [Fixed-input models](docs/model-reference.md#fixed-input-models)
 
-Preprocessing prepares network inputs. Calibration collects FP32 activation statistics, and quantization builds the INT8 graph. Network outputs pass through postprocessing and task evaluation, then a report pairs INT8 with FP32 to calculate recovery. An evaluation config lets `run` use existing ONNX models without calibration or training. [Architecture](docs/architecture.md) explains the stages.
+opennpu-quant is a Python toolkit that converts FP32 ONNX models into signed INT8 models with standard ONNX QuantizeLinear and DequantizeLinear nodes (Q/DQ). It can use floating-point or power-of-two scales and evaluates the resulting models against FP32. The `core10` and `cnn30` presets cover classification, object and face detection, semantic and instance segmentation, and face verification.
+
+The quantizer selects graph boundaries, calibrates activation ranges and writes scales, zero points and quantized weights into ONNX. ONNX Runtime executes the models for calibration and inference and supplies numerical quantization helpers. Round-to-nearest (RTN) can run entirely on CPU. Optional AdaRound uses PyTorch to optimize each layer’s INT8 weight codes on the calibrated grid. The pipeline applies model-specific preprocessing before inference and postprocessing before scoring. An evaluation config can score existing ONNX files directly. [Quantization details](docs/quantization.md)
+
+The presets keep explicit Q/DQ between Conv and Relu or Clip. The `legacy` policy, the Python API default, collects per-tensor statistics. The `groups` policy, which the `core10` and `cnn30` presets of this edition use, calibrates eligible boundaries together and stores one scale and zero-point pair per group. The exported ONNX graph is intended as NPU compiler input. Check device compatibility and accuracy with the target compiler and hardware. [Quantizer sharing](docs/quantizer-rules.md) · [Compatibility and migration](CHANGELOG.md)
 
 ## Requirements
 
@@ -31,21 +35,21 @@ If a large dependency download times out, retry the same device profile with `UV
 opennpu-quant demo --device cuda:0
 ```
 
-The demo calibrates, quantizes and evaluates a small built-in model without downloading assets.
+The demo calibrates, quantizes and evaluates a small built-in model without downloading assets. Add `--adaround` to also run a short AdaRound pass, which checks the PyTorch installation. `opennpu-quant --version` prints the package version.
 
 <a id="2-check-supplied-onnx-models-on-a-few-images"></a>
 
 ### 2. Check supplied ONNX models
 
-Use the core10 archive for [opennpu_quant v1.0.2](https://github.com/cap252/opennpu_quant/releases/tag/v1.0.2). If you received the archives directly, skip the download command and verify them before extraction. Run these commands from the repository root:
+This edition evaluates the model archives of [release v1.1.0-static](https://github.com/cap252/opennpu_quant/releases/tag/v1.1.0-static). Use its core10 archive. If you received the archives directly, skip the download command and verify them before extraction. Do not substitute the standard release catalog for this edition. Run these commands from the repository root:
 
 ```bash
-curl -fL -O https://github.com/cap252/opennpu_quant/releases/download/v1.0.2/cnn30-core10-01-of-01.tar.gz &&
-  sha256sum --check --ignore-missing release-v1.0.2.sha256 &&
-  tar -xzf cnn30-core10-01-of-01.tar.gz
+curl -fL -O https://github.com/cap252/opennpu_quant/releases/download/v1.1.0-static/cnn30-v1.1.0-static-core10-01-of-01.tar.gz &&
+  sha256sum --check --ignore-missing release-v1.1.0-static.sha256 &&
+  tar -xzf cnn30-v1.1.0-static-core10-01-of-01.tar.gz
 ```
 
-The repository’s [checksum list](release-v1.0.2.sha256) verifies the downloaded archives before extraction. Stop if verification fails. This creates `bundle/`, which Git ignores, with the core10 models and evaluation configs. To keep the bundle elsewhere, run these commands in that directory with the path to the checksum list, and pass that location's `bundle/configs/` files to `-c`. The additional20 archives are not needed for core10.
+The repository’s [checksum list](release-v1.1.0-static.sha256) verifies the downloaded archives before extraction. Stop if verification fails. This creates `bundle/`, which Git ignores, with the core10 models and evaluation configs. To keep the bundle elsewhere, run these commands in that directory with the path to the checksum list, and pass that location's `bundle/configs/` files to `-c`. The additional20 archives are not needed for core10.
 
 Prepare ImageNet and COCO using the [dataset layouts](docs/models-and-data.md#prepare-datasets). Replace the source paths below with your own. Preparation checks calibration inputs and the full validation sets, even for a short evaluation. The evaluation itself performs no calibration or training.
 
@@ -69,24 +73,24 @@ Add `--dry-run` to check model and data readiness without inference. Evaluation 
 
 ### 3. Evaluate all selected conditions
 
-Download all three additional20 archives from the same release and extract them alongside core10:
+Download all three additional20 archives from the same release and place them alongside core10. If you received them directly, skip the download loop. Verify all four parts and extract them into the same directory:
 
 ```bash
 (
   for part in 01 02 03
   do
-    archive="cnn30-additional20-${part}-of-03.tar.gz"
-    curl -fL -O "https://github.com/cap252/opennpu_quant/releases/download/v1.0.2/$archive" || exit 1
+    archive="cnn30-v1.1.0-static-additional20-${part}-of-03.tar.gz"
+    curl -fL -O "https://github.com/cap252/opennpu_quant/releases/download/v1.1.0-static/$archive" || exit 1
   done
-  sha256sum --check --ignore-missing release-v1.0.2.sha256 || exit 1
+  sha256sum --check release-v1.1.0-static.sha256 || exit 1
   for part in 01 02 03
   do
-    tar -xzf "cnn30-additional20-${part}-of-03.tar.gz" || exit 1
+    tar -xzf "cnn30-v1.1.0-static-additional20-${part}-of-03.tar.gz" || exit 1
   done
 )
 ```
 
-Each archive extracts independently into `bundle/`. Prepare all datasets, including the complete LFW data. When matching earlier CNN30 inputs, follow the [LFW CPU numerical settings](docs/models-and-data.md#reproduce-lfw-alignment) before preparing LFW. Images and input tensors are not included in the release. The default CNN30 config selects FP32 and six INT8 conditions for each of 30 models:
+Each archive extracts independently into `bundle/`. Prepare all datasets, including the complete LFW data. To reproduce the reference LFW crops, follow the [LFW CPU numerical settings](docs/models-and-data.md#reproduce-lfw-alignment) before preparing LFW. Images and input tensors are not included in the release. The default CNN30 config selects FP32 and six INT8 conditions for each of 30 models:
 
 ```bash
 opennpu-quant run -c bundle/configs/cnn30.yaml --limit full \
@@ -94,7 +98,7 @@ opennpu-quant run -c bundle/configs/cnn30.yaml --limit full \
 opennpu-quant report workspace/evaluations/cnn30
 ```
 
-Check 210 completed conditions and their full evaluation scope. Import `workspace/evaluations/cnn30/results.csv` into Excel. The release also preserves extra core10 candidates, which are selected only by `bundle/configs/core10-candidates.yaml`.
+Check 210 completed conditions and their full evaluation scope. Open `workspace/evaluations/cnn30/results.csv` in Excel, or write the `raw_data` tables with `report --table-profile opennpu_raw` ([Reports and Excel export](docs/reporting.md)).
 
 LFW requires all 6,000 pairs. A small request that includes MobileFaceNet is rejected before inference. The [release evaluation guide](docs/reproducing-results.md) explains paths, optional raw capture and reuse.
 
@@ -117,16 +121,13 @@ opennpu-quant report workspace/example-runs/core10
 
 Preparation requires all 50,000 ImageNet validation images and the calibration inputs, even when this example evaluates only two images. The presets save generated models under `workspace/example-runs/core10/models/resnet18/pot_rtn/network.onnx`. `results.csv` records the partial accuracy and recovery. See [model and data preparation](docs/models-and-data.md) and [run experiments](docs/run-pipeline.md) for full evaluation and AdaRound training.
 
-| Preset for `run` | Models | Conditions | Evaluation scope |
-|---|---|---|---|
-| `core10` (default) | 10 | 7: FP32 and RTN/AdaRound for Asym/PC float, Asym/PC PoT and Sym/PT PoT | Full datasets |
-| `cnn30` | 30 | 7: FP32 and RTN/AdaRound for Asym/PC float, Asym/PC PoT and Sym/PT PoT | Full datasets |
+The default `core10` preset covers 10 models and `cnn30` all 30. Each defines FP32 and six INT8 conditions, RTN and AdaRound for the Asym/PC float, Asym/PC PoT and Sym/PT PoT schemes, and evaluates the full datasets ([presets and schemes](docs/configuration.md#start-with-a-preset)).
 
-A successful fixed-model evaluation verifies the supplied graphs and evaluation path. Recreating their quantization statistics and trained weights requires separate regeneration checks. The [configuration reference](docs/configuration.md) explains generation and evaluation settings.
+A successful evaluation of supplied models verifies the supplied graphs and evaluation path. Recreating their quantization statistics and trained weights requires separate regeneration checks. The [configuration reference](docs/configuration.md) explains generation and evaluation settings.
 
 ## Validation scope
 
-Assess execution completion, reference agreement and benchmark accuracy separately. Benchmark accuracy requires full evaluation of each selected model and condition. For LFW, use all 6,000 pairs. Rescoring saved outputs checks postprocessing and metric calculation. Verifying inference on a new GPU or newly generated INT8 models requires a new evaluation. See [validation scope](docs/validation.md) for the evidence and limits.
+Assess execution completion, reference agreement and benchmark accuracy separately. Benchmark accuracy requires full evaluation of each selected model and condition. For LFW, use all 6,000 pairs. Verifying inference on a new GPU or newly generated INT8 models requires a new evaluation. See [validation scope](docs/validation.md) for the evidence and limits.
 
 ## Python API
 
@@ -146,12 +147,8 @@ save_model(result.model, "model_int8.onnx")
 
 ## Documentation
 
-- **Guides:** [Prepare models and data](docs/models-and-data.md), [Run experiments](docs/run-pipeline.md), [Reports and Excel export](docs/reporting.md), [Python API](docs/api.md), [Evaluate release models](docs/reproducing-results.md)
-- **Reference:** [Configuration reference](docs/configuration.md), [Model reference](docs/model-reference.md), [Evaluation profiles](docs/evaluation-profiles.md), [Validation scope and limitations](docs/validation.md)
-- **Internals:** [How opennpu-quant works](docs/architecture.md), [Quantization logic](docs/quantization.md), [Development checks](tests/README.md)
-
-The [documentation index](docs/README.md) describes each page.
+The documentation index links the guides for data preparation, model export, experiments, evaluation, reports and the Python API. It also covers the architecture, quantization policies, model settings and contributor checks. [Documentation index](docs/README.md)
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY.md).
+Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY.md). The [model notices](MODEL-NOTICES.md) document upstream source licenses and the available licensing information for the weights in the release archives.

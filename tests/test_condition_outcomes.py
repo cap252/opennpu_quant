@@ -17,6 +17,7 @@ from opennpu_quant._io import read_json
 from opennpu_quant.cli import THREAD_VARIABLES, main
 from opennpu_quant.exceptions import (
     EXPECTED_ERRORS,
+    BudgetError,
     ExecutionError,
     InvalidOutputError,
     OutputMismatchError,
@@ -40,6 +41,7 @@ CASES = (
     (ImportError("optional package"), "failed", True),
     (OutputMismatchError("rerun differs"), "failed", True),
     (InvalidOutputError("Nonfinite prediction"), "failed", True),
+    (BudgetError("Calibration cache exceeds its disk budget"), "failed", True),
     (AssertionError("check failed"), "failed", False),
     (TypeError("programming error"), "failed", False),
     (KeyError("missing key"), "failed", False),
@@ -83,7 +85,13 @@ class ConditionStateTests(unittest.TestCase):
     def test_execution_errors_keep_their_builtin_types(self):
         self.assertTrue(issubclass(OutputMismatchError, RuntimeError))
         self.assertTrue(issubclass(InvalidOutputError, ValueError))
-        for kind in (ExecutionError, OutputMismatchError, InvalidOutputError):
+        self.assertTrue(issubclass(BudgetError, MemoryError))
+        for kind in (
+            ExecutionError,
+            OutputMismatchError,
+            InvalidOutputError,
+            BudgetError,
+        ):
             self.assertTrue(issubclass(kind, EXPECTED_ERRORS))
 
     def test_description_omits_an_empty_message(self):
@@ -127,7 +135,7 @@ class EvaluationLoopTests(unittest.TestCase):
             InvalidOutputError, "Nonfinite prediction"
         ) as raised:
             evaluate(model, samples(), evaluator=evaluator())
-        # Callers that caught the former ValueError still do.
+        # Callers that catch ValueError also catch this error.
         self.assertIsInstance(raised.exception, ValueError)
 
 

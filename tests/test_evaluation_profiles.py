@@ -1,3 +1,4 @@
+import importlib.util
 import copy
 from pathlib import Path
 import tempfile
@@ -18,6 +19,10 @@ from tests.test_result_reliability import fixture
 
 
 class EvaluationProfileTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
+    @unittest.skipUnless(
+        importlib.util.find_spec("torchvision"), "torchvision is not installed"
+    )
     def test_yolox_keeps_outside_and_more_than_300_without_mutating_input(self):
         recipe = apply_profile(ModelSpec.load("yolox").recipe, "yolox_torch_nms_v1")
         p = np.zeros((1, 350, 85), np.float32)
@@ -39,6 +44,7 @@ class EvaluationProfileTests(unittest.TestCase):
         self.assertTrue(any(r["bbox"][0] > 10 for r in rows))
         np.testing.assert_array_equal(before, p)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_face_clipping_bug_is_isolated_in_explicit_profile(self):
         import torch
 
@@ -53,6 +59,10 @@ class EvaluationProfileTests(unittest.TestCase):
         np.testing.assert_array_equal(fixed, [[0, 0, 10, 10]] * 6)
         np.testing.assert_array_equal(boxes, [[-2, -2, 12, 12]] * 6)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
+    @unittest.skipUnless(
+        importlib.util.find_spec("torchvision"), "torchvision is not installed"
+    )
     def test_original_nms_boundary_and_equal_score_order(self):
         cfg = copy.deepcopy(ModelSpec.load("yolov5s_seg").recipe["decode"])
         cfg["nms"]["iou"] = 0.6
@@ -77,6 +87,13 @@ class EvaluationProfileTests(unittest.TestCase):
         kept = candidates(p, "yolov5s_seg", cfg)
         np.testing.assert_array_equal(kept[:, 0], [0, 20])
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
+    @unittest.skipUnless(
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
+    )
+    @unittest.skipUnless(
+        importlib.util.find_spec("torchvision"), "torchvision is not installed"
+    )
     def test_segmentation_coefficients_and_serialization(self):
         cfg = ModelSpec.load("yolov5s_seg").recipe["decode"]
         p = np.zeros((1, 1, 117), np.float32)
@@ -106,6 +123,9 @@ class EvaluationProfileTests(unittest.TestCase):
         self.assertEqual(0.12346, rows[0]["score"])
         self.assertEqual(1.123, rows[0]["bbox"][0])
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
+    )
     def test_coco_mask_area_profiles_and_input_preservation(self):
         from pycocotools.coco import COCO
         from pycocotools import mask as api
@@ -155,6 +175,13 @@ class EvaluationProfileTests(unittest.TestCase):
         self.assertEqual([64, 4], areas)
         self.assertEqual(before, pred)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
+    @unittest.skipUnless(
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
+    )
+    @unittest.skipUnless(
+        importlib.util.find_spec("torchvision"), "torchvision is not installed"
+    )
     def test_historical_segmentation_runs_through_model_evaluator(self):
         import json
         from opennpu_quant.models.adapter import ModelEvaluator

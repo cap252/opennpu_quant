@@ -1,5 +1,5 @@
 from dataclasses import dataclass, asdict
-from .config import CalibrationConfig, QuantizationConfig
+from .config import LEGACY_PLACEMENT, CalibrationConfig, QuantizationConfig
 
 # Keep the compact representation's defaults tied to the full policy.
 _DEFAULT_POLICY = QuantizationConfig()
@@ -26,6 +26,19 @@ class Scheme:
         supports 'pot_mse'. These describe INT8 scales, not FP32 execution.
     histogram_bins, quantized_bins : int
         Defaults 2048 and 128; 2 <= quantized_bins <= histogram_bins.
+    placement : str
+        'npu' (default) shares encodings for movement operators and eligible Concat inputs;
+        'independent' quantizes every feature tensor with its own range (1.0.2).
+        from_dict() reads a stored scheme without this key as 'independent'.
+
+    fuse_activations : bool
+        False (default) preserves producer-to-activation Q/DQ. True reproduces
+        older fused boundaries in 'npu' placement. Stored 'npu' schemes lacking
+        this field retain True when read with from_dict().
+
+    quantizer_sharing : str
+        'legacy' (default) or 'groups'. Groups share one observer and ONNX
+        parameter pair; requires npu placement and fuse_activations=False.
 
     Scheme().config() equals QuantizationConfig(); conversion preserves the policy.
 
@@ -46,6 +59,9 @@ class Scheme:
     weight_scale: str = _DEFAULT_POLICY.weight_scale_policy
     histogram_bins: int = _DEFAULT_POLICY.calibration.histogram_bins
     quantized_bins: int = _DEFAULT_POLICY.calibration.quantized_bins
+    placement: str = _DEFAULT_POLICY.placement
+    fuse_activations: bool = _DEFAULT_POLICY.fuse_activations
+    quantizer_sharing: str = _DEFAULT_POLICY.quantizer_sharing
 
     def __post_init__(self):
         self.config()
@@ -68,14 +84,22 @@ class Scheme:
                 self.histogram_bins,
                 self.quantized_bins,
             ),
+            placement=self.placement,
+            fuse_activations=self.fuse_activations,
+            quantizer_sharing=self.quantizer_sharing,
         )
 
     def to_dict(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.quantizer_sharing == "legacy":
+            result.pop("quantizer_sharing")
+        return result
 
     @classmethod
     def from_dict(cls, value):
-        return cls(**value)
+        values = {"placement": LEGACY_PLACEMENT, **value}
+        values.setdefault("fuse_activations", values["placement"] == "npu")
+        return cls(**values)
 
     @property
     def name(self):

@@ -1,6 +1,6 @@
 {
   "core10": {
-    "ordered_config_sha256": "a6001e53f4c4132455fe3cf0c4c5f03e50bb923a0ea9523fbcb776e17aca8e0d",
+    "ordered_config_sha256": "88d64e3a0ec4d5a138f287dc0ac016f2ecf69e9ed9a2586aac52c0c1d606a385",
     "models": 10,
     "conditions": [
       "fp32",
@@ -13,7 +13,7 @@
     ]
   },
   "cnn30": {
-    "ordered_config_sha256": "300df1995710f19bd06447637c77bdb43bfec92e2ceacf3d1f5d036931d9e18f",
+    "ordered_config_sha256": "00fc7d8ed34fb6bd99b127f44dc398680a7e2f378fb01ab3f909f66df77be605",
     "models": 30,
     "conditions": [
       "fp32",

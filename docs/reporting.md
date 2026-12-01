@@ -19,7 +19,7 @@ opennpu-quant results workspace/example-runs/core10/records.json \
 
 `run` and `report` write `results.csv` by default. `settings.json` retains the effective settings and diagnostics. When `report --output` writes to another folder, that folder also receives a `settings.json` for the results it contains, while the run folder's `settings.json` keeps describing the whole run. Select `json`, `tsv` or `md` explicitly for additional reports. Portable `results` exports default to CSV and JSON. `results --format` requires `--output`. No XLSX file is generated.
 
-`--table-profile opennpu_raw` is optional for these commands. It replaces the primary table with the full/partial tables below, using display names that match the workbook. With `results`, this option requires `--output`. With `--stdout csv` or `--stdout tsv` and this profile, stdout shows only the full-evaluation table.
+`--table-profile opennpu_raw` is optional for these commands. It replaces the primary table with the full/partial tables below and uses display names for some tasks and datasets. With `results`, this option requires `--output`. With `--stdout csv` or `--stdout tsv` and this profile, stdout shows only the full-evaluation table.
 
 ## Output files
 
@@ -44,11 +44,11 @@ Records without explicit full-evaluation evidence remain in the partial tables a
 
 `report` also accepts `--models` and `--conditions`. If a condition is missing from the profile tables, look up its reason in `raw_data.metadata.json`. Standalone report commands preserve files in unselected formats. `run` also refreshes existing report files after each condition or model and on success, failure or interruption. Use a new report directory for a clean output set.
 
-`--output` takes the run folder itself or a separate folder. A folder inside `.state` or another run's folder is rejected, so a report never overwrites run files. `results --output` follows the same rule.
+`--output` takes the run folder itself or a separate folder. A path inside a `.state` folder and the folder of another run are rejected, so a report never overwrites run files. `results --output` follows the same rule.
 
 ## The 15-column table
 
-The column names and order follow the `raw data` sheet of the OpenNPU results workbook.
+`results.csv` and the `raw_data` tables use these columns in this order.
 
 | Order | Column | Value |
 |---:|---|---|
@@ -70,13 +70,15 @@ The column names and order follow the `raw data` sheet of the OpenNPU results wo
 
 Accuracy and recovery are plain numbers without a `%` sign or extra rounding. For example, the fraction `0.69684` appears as `69.684`, while `metrics_json` keeps the fraction. Metrics keep their own names in `metrics_json`, so instance segmentation reports `mask_AP50` rather than `AP50`. Semantic segmentation reports only `mIoU` there. Its pixel accuracy, evaluated class count and per-class IoU are metric details, which the CSV and TSV tables do not include. Use `--format json` and read `metric_details` in `records.json` for them.
 
-A typical `scheme` value:
+The `scheme` value of the presets' `pot_adaround` condition:
 
 ```text
-scope=all | activation=asymmetric | weight=per_channel | activation_scale=pot_ceil | weight_scale=pot_ceil | calibration=percentile | rounding=AdaRound
+scope=all | activation=asymmetric | weight=per_channel | activation_scale=pot_ceil | weight_scale=pot_ceil | calibration=percentile | rounding=AdaRound | fuse_activations=false | placement=npu | quantizer_sharing=groups
 ```
 
-The table profile changes only these task and dataset names, to match the workbook's lookups:
+`placement=npu` marks the [NPU Q/DQ placement](quantization.md#qdq-placement), `fuse_activations=false` marks its explicit producer-to-activation Q/DQ, and `quantizer_sharing=groups` marks shared quantizers. Fused NPU policies omit the `fuse_activations` part, and `legacy` sharing omits the `quantizer_sharing` part. Results made with the 1.0.2 placement, such as the networks of the v1.0.2 archives, have no `placement` part.
+
+The table profile changes only these task and dataset names:
 
 | Internal ID or name | Display name |
 |---|---|
@@ -84,7 +86,7 @@ The table profile changes only these task and dataset names, to match the workbo
 | segmentation | semantic_segmentation |
 | lfw_mobilefacenet | lfw |
 
-Models keep their recipe titles. Internal IDs, evaluation profiles and metrics are unchanged. The [format fixture](../tests/fixtures/opennpu_raw_format.json) stores the columns, names and schemes, so the tests do not need the workbook.
+Models keep their recipe titles. Internal IDs, evaluation profiles and metrics are unchanged.
 
 ## FP32 pairing and recovery
 
@@ -92,7 +94,7 @@ Recovery needs a successful FP32 result for the same model in the same run. The 
 
 Without a compatible FP32 result, the denominator and recovery stay blank, and the INT8 measurement is still reported. If FP32 measures 0, its zero is kept and only the recovery is blank. A valid FP32 self-comparison is exactly `100.0`. INT8 recovery is computed as `100 × INT8 accuracy / FP32 accuracy` before display-unit conversion, without rounding. Matching fraction or percent units use their original values, and mixed units are normalized to fractions. Metrics in dB have no recovery ratio. The filters of `report` do not add FP32 automatically, so include it whenever you need recovery, for example `--conditions fp32,pot_rtn`.
 
-Reports use only the current result's `metrics` and `metric_units`. They never copy the original `measurement.metrics`, fill missing values with zero or borrow FP32 from another run directory. A current measurement that differs from the original is reported as measured.
+Reports use only the current result's `metrics` and `metric_units`. They never fill missing values with zero or borrow FP32 from another run directory.
 
 The summary shows a cohort mean per condition over the selected models in one run. The mean is computed only when every selected model has a full evaluation with a matching FP32 result, so partial runs show `mean_recovery: null` even though each row has its own recovery. Records from separate runs are not averaged together.
 
@@ -116,4 +118,4 @@ Failed, unexecuted, unverifiable or metric-less results get no numerical row in 
 
 ## Examples
 
-The [raw data examples](examples/raw-data/README.md) contain a full CSV table and a partial CSV table from saved evaluations, with recovery recalculated using the current formula. They illustrate the format and are not evidence of a full reproduction.
+The [raw data examples](examples/raw-data/README.md) contain a full CSV table and a partial CSV table from saved evaluations. They illustrate the format and are not evidence of a full reproduction.

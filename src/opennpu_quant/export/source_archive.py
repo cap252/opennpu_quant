@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 from .._io import sha256
 from .._locking import RunLock
-from .download import download, extract_archive
+from .._download import download, extract_archive
 
 
 def _documentation_links(source):
@@ -97,14 +97,18 @@ def _verify(zipped, target, text_links, *, recovery_hint=None):
 def checkout_archive(recipe, directory, explicit=None):
     source = recipe["source"]
     folder = Path(directory) / "sources" / recipe["name"] / source["commit"]
-    archive = (
-        Path(explicit).with_suffix(".zip") if explicit else folder.with_suffix(".zip")
-    )
+    managed = folder.with_name(folder.name + ".zip")
+    if explicit:
+        # DIR.zip beside the checkout, also when the directory name has a dot.
+        checkout = Path(os.path.abspath(explicit))
+        archive = checkout.with_name(checkout.name + ".zip")
+    else:
+        archive = managed
     repository = source["repo"].removeprefix("https://github.com/")
     if not archive.is_file():
         archive = download(
             f"https://codeload.github.com/{repository}/zip/{source['commit']}",
-            folder.with_suffix(".zip"),
+            managed,
             sha256_expected=source["archive_sha256"],
         )
     if sha256(archive) != source["archive_sha256"]:

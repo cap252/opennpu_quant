@@ -11,6 +11,9 @@ from unittest.mock import patch
 def _cache_worker(pipe, directory, operation, **options):
     import fcntl
 
+    # A runner started in the background ignores SIGINT, and spawned children
+    # inherit that. The interruption test needs the default KeyboardInterrupt.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     flock = fcntl.flock
 
     def observed_flock(stream, mode):

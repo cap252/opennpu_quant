@@ -31,8 +31,11 @@ class FixedHistograms:
     def add(self, name, values):
         row = self.rows[name]
         values = np.asarray(values, dtype=np.float32).reshape(-1)
-        if not values.size or not np.isfinite(values).all():
-            raise ValueError("Empty/non-finite calibration tensor: " + name)
+        if not values.size:
+            row["images"] += 1
+            return
+        if not np.isfinite(values).all():
+            raise ValueError("Non-finite calibration tensor: " + name)
         signed, signed_edges = np.histogram(
             values, bins=self.bins, range=(-row["bound"], row["bound"])
         )
@@ -94,7 +97,7 @@ class FixedHistograms:
                 tensors=metadata,
                 histogram_sha256=sha256(path),
                 range_headroom="absmax*1.00001+1e-6; all values counted or fail",
-                collection="Fixed edges from independent prior MinMax; one image at a time; signed and absolute histograms",
+                collection="Fixed edges from prior observer MinMax; one observation site at a time; signed and absolute histograms",
                 threshold_implementation="Installed ORT HistogramCollector.compute_percentile / compute_entropy unchanged",
             ),
         )

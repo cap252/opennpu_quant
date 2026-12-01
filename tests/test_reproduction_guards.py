@@ -11,8 +11,8 @@ from opennpu_quant.models.evaluation_profiles import apply_profile
 from opennpu_quant.models.spec import ModelSpec
 
 
-class FinalReproductionTests(unittest.TestCase):
-    def test_research_topk_ties_preserve_public_default(self):
+class ReproductionGuardTests(unittest.TestCase):
+    def test_numpy_topk_ties_preserve_public_default(self):
         from opennpu_quant.evaluation.metrics import TopKClassification
         from opennpu_quant.models.adapter import ModelEvaluator
         from opennpu_quant.models.contracts import EvaluationSample
@@ -33,7 +33,7 @@ class FinalReproductionTests(unittest.TestCase):
         from opennpu_quant._feeds import feed_digest
         from opennpu_quant.configuration import validate
         from opennpu_quant.runner import _ModelRun
-        from opennpu_quant import CalibrationConfig
+        from opennpu_quant import QuantizationConfig
 
         feed = {"images": np.zeros((1, 3, 2, 2), np.float32)}
         digest = hashlib.sha256(feed_digest(feed).encode()).hexdigest()
@@ -46,11 +46,15 @@ class FinalReproductionTests(unittest.TestCase):
         config["calibration"]["expected_samples_identity"] = {name: "0" * 64}
         validate(config)
         fake = SimpleNamespace(
-            statistics=None, config=config, name=name, factory=lambda: iter([feed])
+            statistics=None,
+            config=config,
+            name=name,
+            factory=lambda: iter([feed]),
+            _collection=lambda options, calibration=False: (None, None, None, None),
         )
-        with patch("opennpu_quant.runner.calibrate") as calibrate:
+        with patch("opennpu_quant.runner._collect_statistics") as calibrate:
             with self.assertRaisesRegex(ValueError, "Calibration inputs differ"):
-                _ModelRun._collect_statistics(fake, CalibrationConfig())
+                _ModelRun._collect_statistics(fake, QuantizationConfig())
             calibrate.assert_not_called()
         config["calibration"]["expected_samples_identity"][name] = digest
         config["calibration"]["device"] = "cpu"
@@ -58,4 +62,4 @@ class FinalReproductionTests(unittest.TestCase):
             "opennpu_quant.runner.runtime", side_effect=RuntimeError("guard accepted")
         ):
             with self.assertRaisesRegex(RuntimeError, "guard accepted"):
-                _ModelRun._collect_statistics(fake, CalibrationConfig())
+                _ModelRun._collect_statistics(fake, QuantizationConfig())

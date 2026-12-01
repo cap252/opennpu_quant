@@ -1,3 +1,4 @@
+import importlib.util
 import copy
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -56,6 +57,10 @@ class EvaluationContractTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         apply_profile(recipe, "numpy_topk_v1")
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
+    @unittest.skipUnless(
+        importlib.util.find_spec("torchvision"), "torchvision is not installed"
+    )
     def test_semantic_names_preserve_six_faces_and_input_arrays(self):
         recipe = ModelSpec.load("yolov7_face").recipe
         p = np.zeros((1, 6, 21), np.float32)

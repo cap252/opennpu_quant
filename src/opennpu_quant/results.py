@@ -1,4 +1,7 @@
-"""Measurement records and spreadsheet exports with explicit metric units."""
+"""Measurement records as report table rows with explicit metric units.
+
+report.py writes the files; this module only builds and reads the rows.
+"""
 
 import csv
 import io
@@ -6,7 +9,7 @@ import json
 import logging
 import math
 from pathlib import Path
-from ._io import atomic_json, read_json
+from ._io import read_json
 from ._identity import compare_identity_evidence
 from .data.lfw_protocol import reject_partial_result
 
@@ -142,6 +145,14 @@ def normalize_scheme(value, adaround=None):
         ),
         weight_scale=v.get("weight_scale_policy", v.get("weight_scale", "float")),
         adaround=v.get("adaround") or adaround,
+        # Policies recorded before placement existed used the independent placement.
+        placement=v.get("placement", "independent"),
+        fuse_activations=v.get("fuse_activations", v.get("placement") == "npu"),
+        **(
+            {"quantizer_sharing": v["quantizer_sharing"]}
+            if v.get("quantizer_sharing", "legacy") != "legacy"
+            else {}
+        ),
     )
 
 
@@ -164,7 +175,18 @@ def scheme_label(q):
                 q.get("activation_scale"),
                 q.get("weight_scale"),
                 "AdaRound" if q.get("adaround") else "RTN",
-            ],
+            ]
+            + (["shared_quantizers"] if q.get("quantizer_sharing") == "groups" else [])
+            + (
+                [q["placement"]]
+                + (
+                    ["separate_activations"]
+                    if not q.get("fuse_activations", True)
+                    else []
+                )
+                if q.get("placement", "independent") != "independent"
+                else []
+            ),
         )
     )
 
@@ -187,6 +209,8 @@ def raw_scheme(row):
     parts["rounding"] = {"rtn": "RTN", "adaround": "AdaRound"}.get(
         (row.get("rounding") or "unknown").lower(), "unknown"
     )
+    if q.get("placement") == "npu" and not q.get("fuse_activations", True):
+        parts["fuse_activations"] = False
     # Keep additional policies distinct without adding table columns.
     for key, default in (
         ("activation_dtype", "int8"),
@@ -194,6 +218,8 @@ def raw_scheme(row):
         ("bias_dtype", "int32"),
         ("activation_granularity", "per_tensor"),
         ("weight_symmetric", True),
+        ("placement", "independent"),
+        ("quantizer_sharing", "legacy"),
     ):
         if q.get(key) is not None and q[key] != default:
             parts[key] = q[key]
@@ -480,12 +506,6 @@ def table_text(rows, fields=RAW_FIELDS, *, delimiter="\t"):
     return stream.getvalue()
 
 
-def _text(path, text, encoding):
-    temporary = path.with_name(path.name + ".pending")
-    temporary.write_text(text, encoding=encoding)
-    temporary.replace(path)
-
-
 def normalize_formats(formats, *, allowed=REPORT_FORMATS):
     if formats is None:
         return frozenset(DEFAULT_REPORT_FORMATS) & frozenset(allowed)
@@ -544,99 +564,6 @@ def warn_obsolete_reports(directory):
         )
 
 
-def export_records(
-    records,
-    directory,
-    *,
-    metadata=None,
-    formats=None,
-    table_profile=None,
-    summary=None,
-    refresh=False,
-    baselines=None,
-):
-    """Write requested reports, optionally refreshing existing run reports too.
-
-    ``refresh`` also rewrites supported report files in unselected formats, as
-    a run does after each condition or model. Obsolete metrics tables are
-    preserved. A standalone report warns about them here, and a run warns once
-    before its first refresh. ``baselines`` is passed to :func:`tables` for
-    environment diagnostics.
-    """
-    selected = normalize_formats(formats)
-    directory = Path(directory)
-    if not refresh:
-        warn_obsolete_reports(directory)
-
-    def wanted(name, requested):
-        return requested or (refresh and (directory / name).is_file())
-
-    raw_files = ["raw_data.metadata.json"] + [
-        stem + "." + suffix
-        for stem in ("raw_data", "raw_data.partial")
-        for suffix in ("csv", "tsv")
-    ]
-    compatible = None
-    if table_profile or any(wanted(name, False) for name in raw_files):
-        from .raw_report import build_report
-
-        compatible = build_report(
-            records, profile=table_profile or "opennpu_raw", baselines=baselines
-        )
-    rows = tables(records, baselines=baselines)[0]
-    if summary is None:
-        summary = summarize(
-            records, rows=rows, policy=(metadata or {}).get("report_policy")
-        )
-    raw_rows = [raw_export_row(row) for row in rows]
-    directory.mkdir(parents=True, exist_ok=True)
-    for suffix, delimiter, encoding in (
-        ("csv", ",", "utf-8-sig"),
-        ("tsv", "\t", "utf-8"),
-    ):
-        filename = "results." + suffix
-        if wanted(filename, suffix in selected and not table_profile):
-            _text(
-                directory / filename,
-                table_text(raw_rows, RAW_FIELDS, delimiter=delimiter),
-                encoding,
-            )
-    if wanted("records.json", "json" in selected):
-        atomic_json(
-            directory / "records.json",
-            dict(
-                schema_version=SCHEMA_VERSION, metadata=metadata or {}, records=records
-            ),
-        )
-    if wanted("summary.json", "json" in selected):
-        atomic_json(directory / "summary.json", summary)
-    if wanted("summary.md", "md" in selected):
-        _text(
-            directory / "summary.md",
-            _markdown(
-                summary["rows"],
-                summary["mean_recovery"],
-                summary["report_policy"]["target_mean_recovery"],
-                summary["target_met"],
-            ),
-            "utf-8",
-        )
-    if compatible is not None:
-        from .raw_report import _write_report
-
-        _write_report(
-            compatible,
-            directory,
-            source=metadata,
-            selected=selected if table_profile else frozenset(),
-            refresh_existing=refresh,
-        )
-    from .ort.diagnostics import warn_diagnostics
-
-    warn_diagnostics(rows)
-    return rows
-
-
 def summarize(records, *, rows=None, policy=None):
     """Summarize the selected cohort identically for generated and supplied models."""
     rows = tables(records)[0] if rows is None else rows
@@ -683,48 +610,6 @@ def _cohort_means(rows, config):
             else None
         )
     return means
-
-
-def _markdown(rows, means, target, target_met):
-    from .ort.diagnostics import diagnostic_lines
-
-    lines = [
-        "# Evaluation results",
-        "",
-        "QDQ / matched FP32 × 100; arithmetic mean with equal weight per model.",
-        "",
-        "| Model | Condition | Metric | Accuracy (%) | Recovery (%) | Samples | Complete |",
-        "|---|---|---|---:|---:|---:|---|",
-    ]
-    for r in rows:
-        ratio = "—" if r["recovery_pct"] is None else f"{r['recovery_pct']:.4f}"
-        accuracy = "—" if r["value_pct"] is None else f"{r['value_pct']:.4f}"
-        lines.append(
-            f"| {r['model']} | {r['condition']} | {r['metric']} | {accuracy} | {ratio} | {r['samples']} | {r['complete']} |"
-        )
-    lines += ["", "## Complete cohort mean", ""] + [
-        f"- {c}: {v:.4f}%"
-        if v is not None
-        else f"- {c}: incomplete / unmatched denominator"
-        for c, v in means.items()
-    ]
-    if target is not None:
-        lines += ["", f"Target mean recovery: {target:g}%", ""]
-        lines += [
-            f"- {c}: "
-            + ("not evaluated" if value is None else "met" if value else "not met")
-            for c, value in target_met.items()
-        ]
-    lines += [
-        "",
-        "These metrics describe QDQ accuracy. Integer-kernel or shift execution is not implied.",
-        "A complete local cohort does not certify equivalence to published/reference dataset bytes.",
-    ]
-    diagnostics = diagnostic_lines(rows)
-    if diagnostics:
-        lines += ["", "## Environment diagnostics", ""]
-        lines += ["- " + line for line in diagnostics]
-    return "\n".join(lines) + "\n"
 
 
 def read_records(path):

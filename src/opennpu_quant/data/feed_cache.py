@@ -7,6 +7,7 @@ import numpy as np
 from .._io import atomic_json, object_hash, read_json, sha256
 from .._locking import cache_lock
 from .._feeds import feed_digest, _VerifiedFeed, _fingerprint
+from ..exceptions import BudgetError
 
 
 class FeedCache:
@@ -159,7 +160,8 @@ def prepare_feed_cache(
     FeedCache
         Callable fresh-feed factory with read-only arrays, manifest and reused
         flag. Invalid identity/content raises; insufficient space/budget raises
-        MemoryError. This low-level API does not infer preprocessing provenance.
+        BudgetError, a MemoryError. This low-level API does not infer
+        preprocessing provenance.
 
     Examples
     --------
@@ -202,7 +204,7 @@ def prepare_feed_cache(
                 + (directory / "manifest.json").stat().st_size
                 > max_bytes
             ):
-                raise MemoryError("Existing calibration cache exceeds its disk budget")
+                raise BudgetError("Existing calibration cache exceeds its disk budget")
             cache.reused = True
             return cache
         verify_source()
@@ -241,9 +243,9 @@ def prepare_feed_cache(
             # Each ordered input digest also occupies a JSON string in the manifest.
             estimated += expected_samples * 72 + 4096
             if estimated > max_bytes:
-                raise MemoryError("Calibration cache exceeds its disk budget")
+                raise BudgetError("Calibration cache exceeds its disk budget")
             if shutil.disk_usage(temporary).free < estimated:
-                raise MemoryError("Insufficient free space for calibration input cache")
+                raise BudgetError("Insufficient free space for calibration input cache")
             if reserve is not None:
                 reserve(int(estimated))
             for entry in tensors:
@@ -297,7 +299,7 @@ def prepare_feed_cache(
                 + (temporary / "manifest.json").stat().st_size
             )
             if stored_bytes > max_bytes:
-                raise MemoryError("Calibration cache exceeds its disk budget")
+                raise BudgetError("Calibration cache exceeds its disk budget")
             os.replace(temporary, directory)
             return FeedCache(directory, identity=identity, verify_source=verify_source)
         finally:

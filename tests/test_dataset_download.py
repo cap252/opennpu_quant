@@ -41,7 +41,7 @@ class DatasetDownloadTests(unittest.TestCase):
         )
         if sys.platform == "win32":
             # Production targets Linux. File locking itself is covered separately.
-            for module in ("data.download", "export.download"):
+            for module in ("data.download", "_download"):
                 self.enterContext(
                     patch(
                         "opennpu_quant." + module + ".RunLock",
@@ -139,7 +139,7 @@ class DatasetDownloadTests(unittest.TestCase):
         missing = self.root / "val2017/000000000002.jpg"
         missing.unlink()
         with patch(
-            "opennpu_quant.export.download.urllib.request.urlopen",
+            "opennpu_quant._download.urllib.request.urlopen",
             side_effect=AssertionError("network"),
         ):
             repeated = prepare("coco", self.root, self.manifest, download=True)

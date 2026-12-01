@@ -65,6 +65,18 @@ class ExportContractTests(unittest.TestCase):
                 self.assertEqual(0.0, result["checks"][0]["raw_final"]["output"])
                 self.assertEqual(0.0, result["checks"][0]["partition"]["output"])
 
+    def test_partition_tolerance_scales_with_the_output_magnitude(self):
+        from opennpu_quant.export.finalize import compare
+
+        expected = {"predictions": np.array([894.9227, 0.0193615], np.float32)}
+        rounded = {"predictions": np.array([894.9227, 0.0193453], np.float32)}
+        with self.assertRaises(AssertionError):
+            compare(expected, rounded)
+        self.assertLess(compare(expected, rounded, scaled=True)["predictions"], 2e-5)
+        wrong = {"predictions": np.array([894.9227, 0.1193615], np.float32)}
+        with self.assertRaises(AssertionError):
+            compare(expected, wrong, scaled=True)
+
     def test_missing_fixtures_cannot_be_reported_as_success(self):
         for feeds, references in (([], []), ([{}], []), ([{}], [{}, {}])):
             with self.subTest(feeds=feeds, references=references):

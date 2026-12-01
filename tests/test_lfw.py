@@ -87,6 +87,67 @@ class LfwProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original and horizontal"):
             verification(vectors, pairs, dimensions=2)
 
+    def test_ten_fold_threshold_selection_matches_the_reference_protocol(self):
+        # Overlapping same/different distances, so each fold's threshold matters.
+        rng = np.random.default_rng(5)
+        pairs, vectors, labels = [], {}, []
+        for i in range(6000):
+            same = i % 600 < 300
+            first, second = f"P{i}/P{i}_0001.jpg", f"P{i}/P{i}_0002.jpg"
+            base = rng.standard_normal(8).astype(np.float32)
+            other = (
+                base + rng.normal(0, 0.9, 8).astype(np.float32)
+                if same
+                else rng.standard_normal(8).astype(np.float32)
+            )
+            for key, value in ((first, base), (second, other)):
+                flip = value + rng.normal(0, 0.05, 8).astype(np.float32)
+                vectors[key] = {0: value, 1: flip.astype(np.float32)}
+            pairs.append(
+                dict(pair_id=i, fold=i // 600, first=first, second=second, same=same)
+            )
+            labels.append(same)
+        metrics, details = verification(vectors, pairs, dimensions=8)
+
+        # Reference: sum both views, L2-normalize, squared distance, and for each fold
+        # the first best threshold on the nine other folds.
+        def embedding(key):
+            value = vectors[key][0] + vectors[key][1]
+            return value / np.linalg.norm(value)
+
+        distance = np.array(
+            [
+                np.sum((embedding(p["first"]) - embedding(p["second"])) ** 2)
+                for p in pairs
+            ]
+        )
+        labels = np.array(labels)
+        folds = np.repeat(np.arange(10), 600)
+        thresholds = np.arange(0, 4, 0.01)
+        accuracies, chosen, test_optimal = [], [], []
+        for fold in range(10):
+            train, test = folds != fold, folds == fold
+            scores = [
+                np.mean((distance[train] < t) == labels[train]) for t in thresholds
+            ]
+            best = thresholds[int(np.argmax(scores))]
+            chosen.append(float(best))
+            accuracies.append(np.mean((distance[test] < best) == labels[test]))
+            on_test = [
+                np.mean((distance[test] < t) == labels[test]) for t in thresholds
+            ]
+            test_optimal.append(float(thresholds[int(np.argmax(on_test))]))
+        self.assertEqual(chosen, [row["threshold"] for row in details["folds"]])
+        self.assertAlmostEqual(
+            np.mean(accuracies), metrics["verification_accuracy"], places=12
+        )
+        self.assertAlmostEqual(
+            np.std(accuracies), metrics["verification_std"], places=12
+        )
+        # Choosing on the scored fold itself would give other thresholds.
+        self.assertNotEqual(chosen, test_optimal)
+        self.assertLess(metrics["verification_accuracy"], 0.99)
+
     def test_scope_boundaries_and_removed_options(self):
         from opennpu_quant.cli import build_parser
 
@@ -291,7 +352,7 @@ class LfwAlignmentDependencyTests(unittest.TestCase):
 
 
 class LfwAlignmentReferenceTests(unittest.TestCase):
-    """Crops are compared with the earlier CNN30 inputs; host BLAS details are kept apart."""
+    """Crops are compared with the reference crops. Host BLAS details are kept apart."""
 
     def test_crop_identity_is_order_independent_and_detects_any_crop_change(self):
         from opennpu_quant.data import lfw

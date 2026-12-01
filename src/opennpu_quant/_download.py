@@ -1,9 +1,9 @@
-"""Checksum-verified downloads and safe archive extraction for model export."""
+"""Checksum-verified downloads and safe archive extraction, shared by export and data."""
 
 from pathlib import Path
 import shutil, tarfile, zipfile, urllib.request
-from .._io import sha256
-from .._locking import RunLock
+from ._io import sha256
+from ._locking import RunLock
 
 
 def download(url, destination, *, sha256_expected):

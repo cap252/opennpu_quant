@@ -1,9 +1,9 @@
-"""Public documentation and existing run-reuse diagnostics, with unchanged contracts."""
+"""Public API signatures, documented examples and run-reuse guidance."""
 
 import contextlib
 import copy
 import doctest
-import importlib
+import importlib.util
 import inspect
 import io
 import json
@@ -122,6 +122,8 @@ class PublicDocumentationTests(unittest.TestCase):
         )
         for name in api.__all__:
             with self.subTest(name=name):
+                if name == "apply_adaround" and not importlib.util.find_spec("torch"):
+                    self.skipTest("Torch is not installed")
                 parser = doctest.DocTestParser()
                 test = parser.get_doctest(
                     inspect.getdoc(getattr(api, name)) or "",
@@ -173,6 +175,8 @@ print(json.dumps(dict(
             with self.subTest(kind=type(make_bad()).__name__):
                 with self.assertRaisesRegex(TypeError, "factory"):
                     api.calibrate(model, make_bad())
+                if not importlib.util.find_spec("torch"):
+                    self.skipTest("Torch is not installed")
                 with self.assertRaisesRegex(TypeError, "factory"):
                     api.apply_adaround(model, quantized, make_bad())
 
@@ -257,8 +261,8 @@ class ReuseGuidanceTests(unittest.TestCase):
         complete = out / ".state/toy/pot_rtn/complete.json"
         original = complete.read_bytes()
         with (
-            patch("opennpu_quant.runner.calibrate") as calibration,
-            patch("opennpu_quant.runner.quantize") as quantization,
+            patch("opennpu_quant.runner._collect_statistics") as calibration,
+            patch("opennpu_quant.runner._rtn_from_statistics") as quantization,
             patch("opennpu_quant.runner.evaluate") as evaluation,
         ):
             run(config, paths, formats="csv,json,md")

@@ -1,15 +1,18 @@
 """Public model I/O preserves external-weight and sparse-tensor protections."""
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import onnx
 
 from opennpu_quant import OrtConfig
-from opennpu_quant._io import sha256
+from opennpu_quant._io import atomic_json, atomic_text, sha256
 from opennpu_quant.graph.model import (
     load_model,
     external_data_files,
@@ -82,6 +85,60 @@ def sparse_model(root, *, external=True, component="values", container="initiali
 
 
 class GraphAssetsTests(unittest.TestCase):
+    def test_concurrent_publication_returns_the_hashes_of_each_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = onnx.load(sparse_model(root, external=False))
+            second = copy.deepcopy(first)
+            second.graph.name = "second"
+            models = [first, second]
+            expected = [
+                save_model(model, root / model.graph.name / "shared.onnx")
+                for model in models
+            ]
+            self.assertNotEqual(*expected)
+            dest = root / "shared.onnx"
+            before, after = Barrier(2), Barrier(2)
+            replace = Path.replace
+
+            def publish(candidate, target):
+                before.wait(timeout=10)
+                published = replace(candidate, target)
+                after.wait(timeout=10)
+                return published
+
+            with patch.object(Path, "replace", publish), ThreadPoolExecutor(2) as pool:
+                calls = [pool.submit(save_model, model, dest) for model in models]
+                self.assertEqual(expected, [call.result() for call in calls])
+            self.assertIn(bundle_identity(dest), expected)
+            onnx.checker.check_model(onnx.load(dest))
+
+    def test_incomplete_publication_preserves_prior_file_and_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = onnx.load(sparse_model(root, external=False))
+            for name in ("out.onnx", "out.json", "out.md"):
+                (root / (name + ".pending")).write_text("unrelated")
+            target = root / "out.onnx"
+            saved = save_model(model, target)
+            atomic_json(root / "out.json", {"old": 1})
+            atomic_text(root / "out.md", "prior", "utf-8")
+
+            def fail_write(model, candidate):
+                candidate.write_bytes(b"partial")
+                raise OSError("interrupted write")
+
+            with patch.object(onnx, "save_model", fail_write):
+                with self.assertRaisesRegex(OSError, "interrupted write"):
+                    save_model(model, target)
+            with self.assertRaises(UnicodeEncodeError):
+                atomic_text(root / "out.md", "€", "ascii")
+            self.assertEqual(saved, bundle_identity(target))
+            self.assertEqual("prior", (root / "out.md").read_text())
+            self.assertFalse(list(root.glob(".opennpu-*")))
+            for name in ("out.onnx", "out.json", "out.md"):
+                self.assertEqual("unrelated", (root / (name + ".pending")).read_text())
+
     def test_sparse_external_data_rejected_by_public_load_identity_and_save(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

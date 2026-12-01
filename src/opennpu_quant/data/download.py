@@ -7,7 +7,7 @@ import sys
 
 from .._io import read_json, sha256
 from .._locking import RunLock
-from ..export.download import download, extract_archive
+from .._download import download, extract_archive
 
 
 @dataclass(frozen=True)

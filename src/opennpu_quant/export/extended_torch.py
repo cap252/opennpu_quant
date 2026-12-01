@@ -4,6 +4,7 @@ Imports stay inside the export worker; model evaluation does not import upstream
 checkouts. Checkpoint/source verification is performed before these loaders run.
 """
 
+from contextlib import chdir
 import importlib.util
 import inspect
 import os
@@ -77,8 +78,18 @@ def build(recipe, weight, source):
         )
         if family == "yolov3":
             kwargs.update(inplace=False, fuse=True)
-        base = attempt_load(str(weight), **kwargs)
-        if family == "yolov7":
+            base = attempt_load(str(weight), **kwargs)
+        else:
+            # The pinned YOLOv7 downloader lowercases its entire argument.
+            # Give this isolated export worker a local, lowercase relative name
+            # while preserving the exact checkpoint that checkpoint() verified.
+            with tempfile.TemporaryDirectory() as staging:
+                local_name = "checkpoint.pt"
+                (Path(staging) / local_name).symlink_to(
+                    Path(weight).resolve(strict=True)
+                )
+                with chdir(staging):
+                    base = attempt_load(local_name, **kwargs)
             for module in base.modules():
                 if hasattr(module, "export"):
                     module.export = False
@@ -97,7 +108,7 @@ def build(recipe, weight, source):
         model = First()
     elif family == "yolov4":
         from tool.darknet2pytorch import Darknet
-        from .download import download
+        from .._download import download
 
         cfg = recipe["source"]["config"]
         path = download(
@@ -246,36 +257,6 @@ def static_same(model, feeds):
             parent, _, child = name.rpartition(".")
             setattr(result.get_submodule(parent) if parent else result, child, new)
     result.eval()
-    with torch.no_grad():
-        for feed in feeds:
-            x = torch.from_numpy(feed["images"])
-            torch.testing.assert_close(result(x), model(x), rtol=0, atol=0)
-    return result
-
-
-def fixed_nearest_upsample(model, feeds):
-    """Export integer nearest-neighbor upsampling without float shape arithmetic."""
-    import copy
-    import torch
-
-    result = copy.deepcopy(model)
-    changed = 0
-    for module in result.modules():
-        if isinstance(module, torch.nn.Upsample):
-            scale = module.scale_factor
-            factors = (scale,) if isinstance(scale, (int, float)) else scale
-            if (
-                module.mode != "nearest"
-                or not factors
-                or any(float(v) != int(v) for v in factors)
-            ):
-                raise ValueError(
-                    "Only integer nearest upsampling can use fixed export scales"
-                )
-            module.recompute_scale_factor = False
-            changed += 1
-    if not changed:
-        raise ValueError("Expected an upstream nearest upsample")
     with torch.no_grad():
         for feed in feeds:
             x = torch.from_numpy(feed["images"])

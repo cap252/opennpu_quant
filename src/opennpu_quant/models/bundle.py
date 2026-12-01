@@ -10,9 +10,11 @@ class ModelBundle:
     """network.onnx plus optional CPU host graphs, and the network input mapping.
 
     from_directory() opens an exported model folder. Explicit graph paths read
-    no model.json unless one is given. prepare() turns a preprocessed
-    image into network feeds. finish() runs the postprocess graph on the outputs and
-    adds the output aliases.
+    no model.json unless one is given. The mapping comes from model.json, then the
+    recipe; only a model without a preprocess graph may fall back to images -> images.
+    Each mapped tensor must be the recipe input or a preprocess graph output.
+    prepare() turns a preprocessed image into network feeds. finish() runs the
+    postprocess graph on the outputs and adds the output aliases.
     """
 
     def __init__(self, spec, paths, *, manifest=None, aliases=None):
@@ -47,12 +49,32 @@ class ModelBundle:
             if "postprocess" in self.paths
             else None
         )
-        default = spec.recipe.get("network_input_map", {"images": "images"})
-        self.mapping = (
-            recorded.get("network_input_map", default)
-            if recorded is not None
-            else default
-        )
+        if recorded is not None and "network_input_map" in recorded:
+            mapping, origin = recorded["network_input_map"], "model.json"
+        else:
+            mapping, origin = spec.recipe.get("network_input_map"), "the recipe"
+        if mapping is None:
+            if self.pre is not None:
+                # The default would feed the raw recipe input to the network and skip
+                # the preprocess graph without any error.
+                raise ValueError(
+                    f"{spec.name}: a model with a CPU preprocess graph needs "
+                    "network_input_map in its recipe or the model.json written by export"
+                )
+            mapping = {"images": "images"}
+        sources = {spec.recipe["input"]["name"]}
+        if self.pre is not None:
+            sources.update(v.name for v in self.pre.get_outputs())
+        unknown = sorted(set(mapping.values()) - sources)
+        if unknown:
+            # A graph from another export can name its tensors differently. Stop
+            # here instead of with a bare KeyError on the first prepared input.
+            raise ValueError(
+                f"{spec.name}: network_input_map in {origin} names "
+                f"{', '.join(unknown)}, which is neither the recipe input nor a "
+                f"preprocess graph output ({', '.join(sorted(sources))})"
+            )
+        self.mapping = mapping
         self.aliases = dict(aliases or {})
 
     @classmethod

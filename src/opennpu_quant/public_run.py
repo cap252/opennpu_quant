@@ -359,6 +359,9 @@ def evaluate_config(
     from .models.spec import ModelSpec
 
     _report_options(formats, table_profile)
+    from .evaluation_config import resolve_schemes
+
+    catalog = resolve_schemes(catalog)
     selected, models, signature = _selection(config, catalog)
     root = paths.runs / config["name"]
     state = root / ".state"

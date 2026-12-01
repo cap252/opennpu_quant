@@ -101,7 +101,7 @@ def _verified_result(path, config, status):
     return True
 
 
-def _record(directory, config, status, policy, model, condition):
+def run_folder_record(directory, config, status, policy, model, condition):
     """One portable record per model/condition; unverified results carry no measurement."""
     path = directory / model / condition / "result.json"
     ok = _verified(path, config, status)
@@ -298,7 +298,7 @@ def _generation_records(state):
     status = read_json(state / "status.json")
     policy = report_policy(config.get("report"))
     return [
-        _record(state, config, status, policy, model, condition)
+        run_folder_record(state, config, status, policy, model, condition)
         for model in config["models"]
         for condition in config["conditions"]
     ], policy

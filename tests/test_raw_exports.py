@@ -11,8 +11,8 @@ import unittest
 
 from opennpu_quant._io import atomic_json, object_hash, sha256
 from opennpu_quant.models.spec import ModelSpec, model_names
+from opennpu_quant.report import export_records
 from opennpu_quant.results import (
-    export_records,
     normalize_scheme,
     raw_export_row,
     tables,

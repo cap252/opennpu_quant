@@ -1,5 +1,6 @@
-"""Review regressions for FP32 denominators and user input boundaries."""
+"""Regressions for FP32 denominators and user input boundaries."""
 
+import importlib.util
 import contextlib
 import copy
 import io
@@ -307,8 +308,9 @@ class BaselineRecordValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             paths, config = fixture(Path(folder))
             config["conditions"]["fp32"] = {"scheme": "pot"}
-            # Emulate a pre-fix run by bypassing only the new input guard.
-            # The actual ONNX execution, record persistence and report all run.
+            # Bypass configuration validation, which rejects a quantized FP32
+            # condition, so that execution, record persistence and the report
+            # all run on such records.
             with (
                 patch("opennpu_quant.runner.validate"),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -493,6 +495,39 @@ class AuditBoundaryTests(unittest.TestCase):
                         int(value * unit), config["activation_cache"][field]
                     )
 
+    def test_implicit_fused_activations_warn_in_experiment_files(self):
+        import warnings
+
+        config = small_config()
+        del config["schemes"]["pot"]["fuse_activations"]
+        # With the presets' shared quantizer groups the omission is an error.
+        with self.assertRaisesRegex(ValueError, "fuse_activations=False"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                validate(config)
+        # A file written before shared quantizers has neither field and warns.
+        del config["schemes"]["pot"]["quantizer_sharing"]
+        with self.assertWarnsRegex(UserWarning, "reads as fuse_activations: true"):
+            validate(config)
+        # Unused families are not reported, and an explicit value is silent.
+        config["conditions"] = {"fp32": {}}
+        config["schemes"]["pot"]["fuse_activations"] = False
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            validate(config)
+
+    def test_old_gpu_window_flag_warns_and_conflicts_with_its_new_name(self):
+        from opennpu_quant.cli import build_parser, _apply_run_overrides
+
+        config = small_config()
+        args = build_parser().parse_args(["run", "--gpu-window-mib", "8"])
+        with self.assertWarnsRegex(FutureWarning, "use --gpu-cache-mib"):
+            _apply_run_overrides(config, args)
+        self.assertEqual(8 * 1024**2, config["activation_cache"]["device_bytes"])
+        both = ["run", "--gpu-window-mib", "8", "--gpu-cache-mib", "8"]
+        with self.assertRaisesRegex(ValueError, "old name"):
+            _apply_run_overrides(small_config(), build_parser().parse_args(both))
+
     def test_calibration_types_are_checked_at_construction(self):
         from opennpu_quant import CalibrationConfig, Scheme
 
@@ -669,6 +704,9 @@ class DatasetEvidenceTests(unittest.TestCase):
                 old, Dataset(root / "manifest.json").identity("validation")
             )
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
+    )
     def test_unknown_coco_ids_are_rejected_even_without_predictions(self):
         from pycocotools.coco import COCO
         from opennpu_quant.evaluation.coco import evaluate_predictions

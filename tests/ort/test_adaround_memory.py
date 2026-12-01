@@ -10,9 +10,7 @@ from opennpu_quant import AdaroundConfig
 from opennpu_quant.quant.adaround import _regularizer, _backward_regularizer
 
 
-@unittest.skipUnless(
-    torch is not None, "Optional AdaRound Torch dependency is unavailable"
-)
+@unittest.skipUnless(torch is not None, "Torch is not installed")
 class RegularizerMemoryTests(unittest.TestCase):
     def test_chunked_gradients_match_dense_including_accumulation(self):
         c = AdaroundConfig(steps=10)

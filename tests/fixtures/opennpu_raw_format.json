@@ -1,6 +1,5 @@
 {
-  "source": "OpenNPU results workbook",
-  "sheet": "raw data",
+  "description": "Columns, model names and scheme strings of the opennpu_raw tables",
   "fields": [
     "model",
     "task",

@@ -65,7 +65,8 @@ def wider_face_ap(detections_by_image, ground_truth):
     all_scores = [row[4] for rows in detections_by_image.values() for row in rows]
     if not all_scores:
         return {"AP_" + setting: 0.0 for setting in settings}
-    lowest, highest = min(all_scores), max(all_scores)
+    # The reference starts from max 0 and min 1, so scores outside [0, 1] widen the span.
+    lowest, highest = min(min(all_scores), 1.0), max(max(all_scores), 0.0)
     span = highest - lowest
     if span <= 0:
         raise ValueError("WIDER FACE scores cannot be normalized")

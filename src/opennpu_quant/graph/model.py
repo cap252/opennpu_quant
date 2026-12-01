@@ -4,7 +4,7 @@ from pathlib import Path
 from google.protobuf.message import DecodeError
 import onnx
 from onnx.external_data_helper import _get_all_tensors, convert_model_from_external_data
-from opennpu_quant._io import object_hash, sha256
+from opennpu_quant._io import object_hash, sha256, staged_file
 from .._protobuf import is_repeated
 
 
@@ -66,6 +66,12 @@ def load_model(source):
     return model
 
 
+def constant_initializers(model):
+    """Initializers whose values cannot be overridden by a graph input."""
+    inputs = {value.name for value in model.graph.input}
+    return [tensor for tensor in model.graph.initializer if tensor.name not in inputs]
+
+
 def model_identity(source):
     return hashlib.sha256(
         load_model(source).SerializeToString(deterministic=True)
@@ -111,8 +117,8 @@ def save_model(model, path):
         Copied before saving. External weights are materialized; an unresolved
         external-data ModelProto must instead be supplied as its bundle path.
     path : path-like
-        Destination ONNX file; parent directories are created. An existing
-        destination is replaced only after writing its .pending file.
+        Destination ONNX file. Parent directories are created. Each call
+        atomically publishes its own file after computing its hashes.
 
     Returns
     -------
@@ -134,7 +140,7 @@ def save_model(model, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     owned = load_model(model)
     onnx.checker.check_model(owned)
-    temporary = path.with_suffix(path.suffix + ".pending")
-    onnx.save_model(owned, temporary)
-    temporary.replace(path)
-    return bundle_identity(path)
+    with staged_file(path) as candidate:
+        onnx.save_model(owned, candidate)
+        identity = bundle_identity(candidate)
+    return identity

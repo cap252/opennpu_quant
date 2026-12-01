@@ -1,3 +1,4 @@
+import importlib.util
 import copy, json, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -139,7 +140,7 @@ class PortableTests(unittest.TestCase):
 
     def test_atomic_download_and_archive_escape(self):
         import hashlib, tarfile, io
-        from opennpu_quant.export.download import download, extract_archive
+        from opennpu_quant._download import download, extract_archive
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -188,6 +189,7 @@ class PortableTests(unittest.TestCase):
                     with RunLock(Path(temp) / "lock"):
                         pass
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_local_registered_model_runner_resume_report_and_tamper(self):
         from PIL import Image
         import yaml
@@ -283,7 +285,8 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(7, len(result["rows"]))
             self.assertTrue(all(r["complete"] for r in result["rows"]))
             with patch(
-                "opennpu_quant.runner.quantize", side_effect=AssertionError("reuse")
+                "opennpu_quant.runner._rtn_from_statistics",
+                side_effect=AssertionError("reuse"),
             ):
                 run(config, paths, formats="csv,json,md")
             target = paths.runs / "toy_run/.state/toy/pot_rtn/result.json"

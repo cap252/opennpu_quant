@@ -6,6 +6,7 @@ import importlib.util
 from unittest.mock import patch
 import numpy as np
 from opennpu_quant.data.feed_cache import prepare_feed_cache
+from opennpu_quant.exceptions import BudgetError
 from opennpu_quant import OrtConfig, quantize, QuantizationConfig, CalibrationConfig
 from tests.library_fixtures import toy_model, feeds
 
@@ -194,7 +195,7 @@ class InputCacheTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.cache(d, **kw)
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch not installed")
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_adaround_cache_codes_frozen_parameters_and_resume(self):
         from opennpu_quant import apply_adaround, AdaroundConfig, ActivationCacheConfig
         from opennpu_quant.quant import adaround
@@ -267,7 +268,7 @@ class InputCacheTests(unittest.TestCase):
                     )
                 self.assertEqual(original, model.SerializeToString())
 
-    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch not installed")
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_interrupted_layer_prefix_resumes_with_cached_feeds(self):
         import onnx
         from opennpu_quant import apply_adaround, AdaroundConfig
@@ -401,7 +402,7 @@ class CacheBudgetContractTests(unittest.TestCase):
             total = sum(
                 p.stat().st_size for p in cache.directory.iterdir() if p.is_file()
             )
-            with self.assertRaisesRegex(MemoryError, "disk budget"):
+            with self.assertRaisesRegex(BudgetError, "disk budget"):
                 prepare_variable_feed_cache(
                     root / "cache", factory, max_bytes=total - 1, **args
                 )
@@ -450,7 +451,7 @@ class CacheBudgetContractTests(unittest.TestCase):
                 verify_source=verify,
                 expected_samples=1000,
             )
-            with self.assertRaisesRegex(MemoryError, "disk budget"):
+            with self.assertRaisesRegex(BudgetError, "disk budget"):
                 prepare_feed_cache(root / "cache", factory, max_bytes=9000, **args)
             self.assertFalse((root / "cache").exists())
             cache = prepare_feed_cache(

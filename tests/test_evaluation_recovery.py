@@ -1,5 +1,6 @@
 """Recover internal evaluation evidence once, without retrying failed inference."""
 
+import importlib.util
 import contextlib
 import json
 import io
@@ -39,7 +40,7 @@ def recovery_fixture(root, mode, *, adaround=False):
 
 def forbid_generation():
     stack = contextlib.ExitStack()
-    for name in ("calibrate", "quantize", "apply_adaround"):
+    for name in ("_collect_statistics", "_rtn_from_statistics", "apply_adaround"):
         stack.enter_context(
             patch.object(runner, name, side_effect=AssertionError(name))
         )
@@ -221,6 +222,7 @@ class EvaluationRecoveryTests(unittest.TestCase):
                         ["reused", "reused"], [r["state"] for r in reused["rows"]]
                     )
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_saved_adaround_model_is_not_retrained_during_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, _, out, execute = recovery_fixture(Path(tmp), "generate", adaround=True)

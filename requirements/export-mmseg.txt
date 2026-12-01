@@ -6,6 +6,7 @@
 # "$UV_BIN" pip install --python workspace/mmseg-venv/bin/python mmcv==2.1.0 -f https://download.openmmlab.com/mmcv/dist/cpu/torch2.1/index.html
 numpy==1.26.4
 onnx==1.17.0
+onnxsim==0.4.36
 onnxruntime-gpu==1.20.2
 PyYAML==6.0.2
 pillow==11.1.0

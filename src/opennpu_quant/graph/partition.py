@@ -31,6 +31,7 @@ def extract(model, input_names, output_names):
     tensors = {t.name: t for t in graph.initializer}
     producers = {v: i for i, n in enumerate(graph.node) for v in n.output}
     boundary = set(input_names)
+    original_inputs = {value.name for value in graph.input}
     needed = set()
     constants = set()
     leaves = set()
@@ -40,7 +41,11 @@ def extract(model, input_names, output_names):
             return
         if name in boundary:
             leaves.add(name)
+            if name in tensors:
+                constants.add(name)
             return
+        if name in original_inputs:
+            raise ValueError("Unbound graph input/capture: " + name)
         if name in tensors:
             constants.add(name)
             return
@@ -89,7 +94,12 @@ def rename_input(model, before, after):
         for i, value in enumerate(n.input):
             if value == before:
                 n.input[i] = after
-    for v in [*result.graph.input, *result.graph.value_info]:
+    for v in [
+        *result.graph.input,
+        *result.graph.output,
+        *result.graph.value_info,
+        *result.graph.initializer,
+    ]:
         if v.name == before:
             v.name = after
     onnx.checker.check_model(result)

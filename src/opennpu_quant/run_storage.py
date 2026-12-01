@@ -86,6 +86,9 @@ def link_model(source, destination):
     except OSError:
         shutil.copyfile(source, temporary)
     temporary.replace(destination)
+    # rename() does nothing when both names already link to the same file, as when
+    # a host graph is linked again for another condition. Drop the leftover name.
+    temporary.unlink(missing_ok=True)
 
 
 def can_archive_for_config_changes(changes):

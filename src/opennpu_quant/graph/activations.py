@@ -11,6 +11,7 @@ import math
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper
+from .model import constant_initializers
 
 
 NATIVE = {
@@ -293,7 +294,7 @@ class Recognizer:
         }
         self.constants = {
             initializer.name: numpy_helper.to_array(initializer)
-            for initializer in model.graph.initializer
+            for initializer in constant_initializers(model)
         }
         typed_values = (
             list(model.graph.input)

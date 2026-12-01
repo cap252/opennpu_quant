@@ -10,7 +10,10 @@ import unittest
 from opennpu_quant.report import report as run_report
 from opennpu_quant._io import atomic_json, object_hash, read_json, sha256
 from opennpu_quant.raw_report import build_report, write_report
-from opennpu_quant.results import RAW_FIELDS, export_records
+from opennpu_quant.models.spec import ModelSpec, model_names
+from opennpu_quant.raw_report import DATASET_NAMES, TASK_NAMES
+from opennpu_quant.report import export_records
+from opennpu_quant.results import RAW_FIELDS, normalize_scheme
 from tests.test_results import record
 
 FIXTURE = read_json(Path(__file__).parent / "fixtures/opennpu_raw_format.json")
@@ -213,3 +216,61 @@ print(json.dumps(sorted({'numpy','onnx','onnxruntime','torch','tensorflow','cv2'
             self.assertEqual(
                 "\t".join(RAW_FIELDS) + "\n", (Path(temp) / "raw_data.tsv").read_text()
             )
+
+
+class RawFormatTests(unittest.TestCase):
+    """The fixture pins the opennpu_raw columns, model names and scheme strings."""
+
+    def test_columns_match_the_fixture(self):
+        self.assertEqual(FIXTURE["fields"], RAW_FIELDS)
+
+    def test_packaged_models_use_the_fixture_names(self):
+        rows = [
+            [
+                recipe["title"],
+                TASK_NAMES.get(recipe["task"], recipe["task"]),
+                DATASET_NAMES.get(recipe["dataset"], recipe["dataset"]),
+            ]
+            for recipe in (ModelSpec.load(name).recipe for name in model_names())
+        ]
+        self.assertEqual(sorted(map(list, FIXTURE["models"])), sorted(rows))
+
+    def schemes(self, placement):
+        records = [record(full_evaluation=True)]
+        for symmetric, granularity in ((False, "per_channel"), (True, "per_tensor")):
+            for scale in ("float", "pot_ceil"):
+                for adaround in (None, {"steps": 10}):
+                    policy = dict(
+                        scope="all",
+                        activation_symmetric=symmetric,
+                        weight_granularity=granularity,
+                        method="percentile",
+                        percentile=99.99,
+                        activation_scale=scale,
+                        weight_scale=scale,
+                        adaround=adaround,
+                    )
+                    if placement:
+                        policy["placement"] = placement
+                    records.append(
+                        record(
+                            f"q{len(records)}",
+                            0.7,
+                            full_evaluation=True,
+                            quantization=normalize_scheme(policy),
+                        )
+                    )
+        return sorted({row["scheme"] for row in build_report(records)["full"]})
+
+    def test_policy_groups_keep_the_fixture_schemes(self):
+        # Policies recorded without a placement, and the 1.0.2 placement itself.
+        for placement in (None, "independent"):
+            with self.subTest(placement=placement):
+                self.assertEqual(sorted(FIXTURE["schemes"]), self.schemes(placement))
+
+    def test_npu_placement_adds_one_scheme_part(self):
+        expected = [
+            scheme if scheme == "FP32" else scheme + " | placement=npu"
+            for scheme in FIXTURE["schemes"]
+        ]
+        self.assertEqual(sorted(expected), self.schemes("npu"))

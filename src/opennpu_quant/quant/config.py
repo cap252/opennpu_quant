@@ -3,6 +3,11 @@ import math
 
 ACTIVATION_SCALE_POLICIES = ("float", "pot_nearest", "pot_ceil")
 WEIGHT_SCALE_POLICIES = (*ACTIVATION_SCALE_POLICIES, "pot_mse")
+# Where activation Q/DQ goes. 'npu' follows fused integer kernels; 'independent' is the
+# 1.0.2 placement, in which every feature tensor is quantized with its own range.
+PLACEMENTS = ("npu", "independent")
+# Stored policies written before placement existed used the independent placement.
+LEGACY_PLACEMENT = "independent"
 
 
 def scale_policies(scheme):
@@ -108,7 +113,9 @@ class AdaroundConfig:
         'auto' (default), 'cpu' or 'cuda'; auto follows the ORT providers.
         GPU index comes from OrtConfig, not a 'cuda:N' value here.
     atol, rtol : float
-        Nonnegative local-operation parity bounds, defaults 1e-5 and 1e-4.
+        Nonnegative local-operation parity bounds, defaults 1e-5 and 1e-4. The largest
+        Torch/ORT difference in a layer output must be within atol + rtol times the
+        largest ORT output magnitude.
     validation : str
         Strict by default. Functional smoke records finite numerical mismatches
         in each layer audit; shapes and dtypes must still match.
@@ -217,6 +224,20 @@ class QuantizationConfig:
         None means RTN only; a configuration enables subsequent fixed-encoding AdaRound.
     weight_group_size : None
         Must remain None; per-group weights are unsupported.
+    placement : str
+        'npu' (default) or 'independent'. 'npu' keeps the input encoding for
+        value-moving operators and shares a Concat encoding where its inputs allow.
+        'independent' quantizes every feature tensor with its own range (the 1.0.2 behavior). from_dict() reads a
+        stored policy without this key as 'independent'.
+
+    quantizer_sharing : str
+        'legacy' (default) selects tensor statistics; 'groups' plans shared
+        observers and range constraints before calibration. Requires explicit
+        npu Q/DQ. See docs/quantizer-rules.md.
+    fuse_activations : bool
+        False (default) keeps Q/DQ between a producer and Relu/Clip/LeakyRelu.
+        True explicitly selects the older fused-boundary policy; requires 'npu'.
+        from_dict() preserves old stored 'npu' policies without this field as True.
 
     scheme() returns the engine's policy dict, not a public Scheme object.
 
@@ -243,12 +264,27 @@ class QuantizationConfig:
     weight_scale_policy: str = "float"
     adaround: AdaroundConfig | None = None
     weight_group_size: int | None = None
+    placement: str = "npu"
+    fuse_activations: bool = False
+    quantizer_sharing: str = "legacy"
 
     def __post_init__(self):
         scale_policies(vars(self))
-        for key in ("activation_symmetric", "weight_symmetric"):
+        if self.placement not in PLACEMENTS:
+            raise ValueError("placement must be npu or independent")
+        for key in ("activation_symmetric", "weight_symmetric", "fuse_activations"):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"{key} must be boolean (true or false)")
+        if self.fuse_activations and self.placement != "npu":
+            raise ValueError("fuse_activations requires npu placement")
+        if self.quantizer_sharing not in ("legacy", "groups"):
+            raise ValueError("quantizer_sharing must be legacy or groups")
+        if self.quantizer_sharing == "groups" and (
+            self.placement != "npu" or self.fuse_activations
+        ):
+            raise ValueError(
+                "Shared quantizers require explicit npu Q/DQ placement (placement=npu, fuse_activations=False)"
+            )
         if not isinstance(self.calibration, CalibrationConfig):
             raise TypeError("calibration must be CalibrationConfig")
         if self.adaround is not None and not isinstance(self.adaround, AdaroundConfig):
@@ -270,11 +306,16 @@ class QuantizationConfig:
             raise ValueError("Only basic/all ONNX QDQ are implemented")
 
     def to_dict(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.quantizer_sharing == "legacy":
+            result.pop("quantizer_sharing")
+        return result
 
     @classmethod
     def from_dict(cls, value):
         values = dict(value)
+        values.setdefault("placement", LEGACY_PLACEMENT)
+        values.setdefault("fuse_activations", values["placement"] == "npu")
         for name in ("activation_precision", "weight_precision"):
             if name in values:
                 values[name] = QuantPrecision(**values[name])
@@ -304,6 +345,13 @@ class QuantizationConfig:
             )
         if self.adaround is not None:
             result["adaround"] = self.adaround.to_dict()
+        if self.quantizer_sharing != "legacy":
+            result["quantizer_sharing"] = self.quantizer_sharing
+        # Omitted for the 1.0.2 placement, so its engine policy and identities stay the same.
+        if self.placement != LEGACY_PLACEMENT:
+            result["placement"] = self.placement
+            if not self.fuse_activations:
+                result["fuse_activations"] = False
         return result
 
     @property
@@ -319,6 +367,12 @@ class QuantizationConfig:
         )
         if self.adaround is not None:
             suffix += "__adaround_" + self.adaround.identity[:16]
+        if self.quantizer_sharing != "legacy":
+            suffix += "__quantizer_" + self.quantizer_sharing
+        if self.placement != LEGACY_PLACEMENT:
+            suffix += "__placement_" + self.placement
+            if not self.fuse_activations:
+                suffix += "__separate_activations"
         granularity = {
             "per_tensor": "_w_pt_",
             "per_channel": "_w_pc_",

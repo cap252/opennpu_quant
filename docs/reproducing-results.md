@@ -13,7 +13,7 @@ opennpu-quant run -c bundle/configs/core10.yaml \
   --output workspace/evaluations
 ```
 
-The config refers to `catalog.json`. Model paths are relative to that catalog, so the bundle can be moved as a unit. `data prepare` writes local manifests under `<data-dir>/<dataset>/manifest.json`. Use that same `--data-dir` for `run`. Original data remains outside the bundle, and no bindings file is required. See [workspace paths](configuration.md#workspace-paths) for path overrides.
+The config refers to `catalog.json`. Model paths are relative to that catalog, so the bundle can be moved as a unit. `data prepare` writes local manifests under `<data-dir>/<dataset>/manifest.json`. Use that same `--data-dir` for `run`. Original data remains outside the bundle. See [workspace paths](configuration.md#workspace-paths) for path overrides.
 
 ### External ONNX weights
 
@@ -23,7 +23,7 @@ Keep each external weight file at the relative path recorded by its ONNX graph. 
 
 ## Prepare LFW
 
-For ordinary evaluation, prepare the complete LFW dataset with `data prepare lfw_mobilefacenet` as described in the [dataset guide](models-and-data.md#prepare-datasets). This prepares aligned images and the manifest used by `run`. LFW images and input tensors are not included in the release. Matching earlier CNN30 inputs also requires the [documented LFW alignment CPU setting](models-and-data.md#reproduce-lfw-alignment). Verify the aligned crop hashes before comparing accuracy. The same original JPEGs and pairs alone do not establish identical model inputs.
+For ordinary evaluation, prepare the complete LFW dataset with `data prepare lfw_mobilefacenet` as described in the [dataset guide](models-and-data.md#prepare-datasets). This prepares aligned images and the manifest used by `run`. LFW images and input tensors are not included in the release. Reproducing the reference crops also requires the [documented LFW alignment CPU setting](models-and-data.md#reproduce-lfw-alignment). Check that preparation reports `matches_reference_crops: true` before comparing LFW accuracy. The same original JPEGs and pairs alone do not establish identical model inputs.
 
 ## Choose a model set
 
@@ -31,9 +31,8 @@ For ordinary evaluation, prepare the complete LFW dataset with `data prepare lfw
 |---|---|
 | `bundle/configs/core10.yaml` | The core 10 models, seven default conditions each |
 | `bundle/configs/cnn30.yaml` | All 30 models, seven default conditions each |
-| `bundle/configs/core10-candidates.yaml` | All 131 supplied core10 candidates |
 
-The release contains 271 candidates. The extra core10 RTN percentiles and YOLOv5s float AdaRound candidate are preserved without being evaluated automatically by the default configs. Classification uses stable top-k ranking. Detection, segmentation and LFW retain their recorded input and scoring conventions.
+The release contains 210 networks, one for each default condition. Classification uses stable top-k ranking. Detection, segmentation and LFW use the input and scoring conventions recorded in the catalog.
 
 ## Scale up from one model
 
@@ -53,16 +52,12 @@ Evaluation and its `--dry-run` preparation checks exit with code 1 if any condit
 
 `--save-predictions`, `--raw-samples` and `--raw-sample-ids` retain optional diagnostics. Raw capture is bounded by `--raw-max-mib`. A normal run does not retain sample files or repeat every inference.
 
-<a id="check-one-model"></a>
 <a id="preparation-states"></a>
-<a id="check-agreement-with-the-original-measurements"></a>
-<a id="compare-two-servers"></a>
 <a id="gpu-environment-and-numerical-verdicts"></a>
-<a id="files-written-by-reproduce"></a>
 
 ## Diagnostics and execution errors
 
-Environment and historical numerical differences are diagnostics. File corruption, invalid inputs, non-finite outputs, missing evaluation samples, a profiled first input whose outputs differ from the evaluated ones, and ONNX Runtime session or inference failures are execution errors.
+Environment differences are diagnostics. File corruption, invalid inputs, non-finite outputs, missing evaluation samples, a profiled first input whose outputs differ from the evaluated ones, and ONNX Runtime session or inference failures are execution errors.
 
 With an evaluation config, an execution error affects only its condition. The condition is recorded as `failed`, or as `pending` when preparation is missing a file, together with its error in `.state/status.json`. Later conditions still run, completed results are kept, and the command exits with code 1 after printing the summary. Fix the cause and repeat the command to run the remaining conditions. A generation config stops at the first execution error, records it in `.state/status.json` and exits with code 2.
 

@@ -3,7 +3,7 @@ import shutil, subprocess, sys
 import inspect
 import numpy as np
 from .._io import sha256
-from .download import download
+from .._download import download
 
 
 def checkpoint(recipe, directory, explicit=None):

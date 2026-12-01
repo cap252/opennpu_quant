@@ -61,11 +61,13 @@ CNN30_ADDITIONS = (
 
 
 # Reviewed per-condition calibration percentiles. Runtime presets are standalone.
+# Each AdaRound condition uses the percentile of its RTN condition, as in the
+# v1.1.0-static archives.
 PERCENTILES = {
     "resnet18": {
         "float_adaround": 99.999,
         "float_rtn": 99.999,
-        "pot_adaround": 99.99,
+        "pot_adaround": 99.999,
         "pot_rtn": 99.999,
         "sym_pot_adaround": 99.99,
         "sym_pot_rtn": 99.99,
@@ -111,7 +113,7 @@ PERCENTILES = {
         "sym_pot_rtn": 99.9,
     },
     "efficientnet_b0": {
-        "float_adaround": 99.9,
+        "float_adaround": 99.99,
         "float_rtn": 99.99,
         "pot_adaround": 99.9,
         "pot_rtn": 99.9,
@@ -151,7 +153,7 @@ PERCENTILES = {
         "sym_pot_rtn": 99.999,
     },
     "inception_v3": {
-        "float_adaround": 99.999,
+        "float_adaround": 99.99,
         "float_rtn": 99.99,
         "pot_adaround": 99.99,
         "pot_rtn": 99.99,
@@ -183,7 +185,7 @@ PERCENTILES = {
         "sym_pot_rtn": 99.9,
     },
     "yolov5s": {
-        "float_adaround": 99.999,
+        "float_adaround": 99.99,
         "float_rtn": 99.99,
         "pot_adaround": 99.99,
         "pot_rtn": 99.99,
@@ -257,7 +259,7 @@ PERCENTILES = {
     "deeplabv3_mnv2_voc": {
         "float_adaround": 99.9,
         "float_rtn": 99.9,
-        "pot_adaround": 99.99,
+        "pot_adaround": 99.9,
         "pot_rtn": 99.9,
         "sym_pot_adaround": 99.99,
         "sym_pot_rtn": 99.99,
@@ -305,6 +307,11 @@ PERCENTILES = {
 }
 
 
+# Fixed-input models that calibrate their traced network on the source preprocessing,
+# keeping the fixed input's padding out of the ranges and AdaRound.
+SOURCE_INPUTS = ("yolov7_face",)
+
+
 def _models():
     return dict(core10=list(CORE_MODELS), cnn30=[*CORE_MODELS, *CNN30_ADDITIONS])
 
@@ -322,6 +329,8 @@ def _common():
             policy = replace(
                 policy, activation_symmetric=True, weight_granularity="per_tensor"
             )
+        # The v1.1.0-static archives were generated with shared quantizer groups.
+        policy = replace(policy, quantizer_sharing="groups")
         schemes[family] = {
             k: v
             for k, v in policy.to_dict().items()
@@ -397,6 +406,9 @@ def presets():
         config["percentiles"] = {
             model: deepcopy(PERCENTILES[model]) for model in config["models"]
         }
+        sources = [m for m in SOURCE_INPUTS if m in config["models"]]
+        if sources:
+            config["calibration"]["source_inputs"] = sources
         validate(config)
         result[name] = config
     return result

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from opennpu_quant._io import atomic_json, sha256
+from opennpu_quant._io import atomic_json, read_json, sha256
 from opennpu_quant.models.bundle import ModelBundle
 from opennpu_quant.graph.model import bundle_identity
 from opennpu_quant.models.spec import ModelSpec
@@ -30,8 +30,16 @@ class ModelBundleTests(unittest.TestCase):
         self.assertEqual({"images": "prepared"}, bundle.mapping)
         self.assertEqual({}, bundle.validation)
         spec.recipe.pop("network_input_map")
-        bundle = ModelBundle.from_directory(spec, directory)
-        self.assertEqual({"images": "images"}, bundle.mapping)
+        # Without a recorded or recipe mapping the raw input would bypass the
+        # preprocess graph silently, so the bundle refuses to guess.
+        with self.assertRaisesRegex(ValueError, "toy: a model with a CPU preprocess"):
+            ModelBundle.from_directory(spec, directory)
+        with tempfile.TemporaryDirectory() as other:
+            paths, _ = fixture(Path(other))
+            spec = ModelSpec.load(paths.models / "toy" / "recipe.yaml")
+            spec.recipe.pop("network_input_map", None)
+            bundle = ModelBundle.from_directory(spec, paths.models / "toy")
+            self.assertEqual({"images": "images"}, bundle.mapping)
 
     def test_model_json_mapping_and_validation_take_precedence(self):
         spec, directory = self.toy(host="preprocess")
@@ -62,6 +70,45 @@ class ModelBundleTests(unittest.TestCase):
         bundle = ModelBundle(spec, graphs, manifest=str(directory / "model.json"))
         self.assertEqual({"images": "images"}, bundle.mapping)
         self.assertEqual({"state": "strict"}, bundle.validation)
+
+    def test_mapping_must_name_the_recipe_input_or_a_preprocess_output(self):
+        spec, directory = self.toy(host="preprocess")
+        # An archive and a fresh export can name the preprocess output
+        # differently, so a stale name stops the bundle before any input.
+        spec.recipe["network_input_map"] = {"images": "/wrapped/prepared"}
+        with self.assertRaisesRegex(
+            ValueError,
+            r"toy: network_input_map in the recipe names /wrapped/prepared, "
+            r"which is neither the recipe input nor a preprocess graph output "
+            r"\(images, prepared\)",
+        ):
+            ModelBundle.from_directory(spec, directory)
+        atomic_json(
+            directory / "model.json",
+            dict(
+                files={
+                    name: digest
+                    for p in directory.glob("*.onnx")
+                    for name, digest in bundle_identity(p)["files"].items()
+                },
+                network_input_map={"images": "missing"},
+            ),
+        )
+        with self.assertRaisesRegex(
+            ValueError, "network_input_map in model.json names missing"
+        ):
+            ModelBundle.from_directory(spec, directory)
+        spec.recipe["network_input_map"] = {"images": "prepared"}
+        atomic_json(
+            directory / "model.json",
+            dict(
+                read_json(directory / "model.json"),
+                network_input_map={"images": "images"},
+            ),
+        )
+        self.assertEqual(
+            {"images": "images"}, ModelBundle.from_directory(spec, directory).mapping
+        )
 
     def test_changed_graph_is_rejected_before_its_session_and_missing_graph_named(self):
         spec, directory = self.toy(host="postprocess")
@@ -152,8 +199,17 @@ class ExternalBundleContractTests(unittest.TestCase):
                         validation={"passed": True},
                     ),
                 )
+                # The recipe input x feeds the network directly, or through the
+                # preprocess graph's output y when that graph is the one tested.
                 spec = SimpleNamespace(
-                    name="custom", recipe={"graphs": {role: "graph.onnx"}}
+                    name="custom",
+                    recipe={
+                        "input": {"name": "x"},
+                        "graphs": {role: "graph.onnx"},
+                        "network_input_map": {
+                            "images": "y" if role == "preprocess" else "x"
+                        },
+                    },
                 )
                 self.assertTrue(
                     ModelBundle.from_directory(spec, root).validation["passed"]

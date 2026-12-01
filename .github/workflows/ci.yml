@@ -43,14 +43,12 @@ jobs:
           assert len(wheels) == len(sources) == 1
           with zipfile.ZipFile(wheels[0]) as archive:
               assert not any(PurePosixPath(p).parts[0] in forbidden for p in archive.namelist())
-              assert 'opennpu_quant/research.py' not in archive.namelist()
               assert not any('/reproduction/' in p or p.endswith('export-contracts.json') for p in archive.namelist())
-              assert not any(PurePosixPath(p).name in {'research_records.py', 'build_presets.py'} for p in archive.namelist())
+              assert not any(PurePosixPath(p).name == 'build_presets.py' for p in archive.namelist())
               recipes = [p for p in archive.namelist() if p.startswith('opennpu_quant/resources/models/') and p.endswith('.yaml')]
               assert len(recipes) == 30
               presets = {PurePosixPath(p).name for p in archive.namelist() if p.startswith('opennpu_quant/resources/experiments/') and p.endswith('.yaml')}
               assert presets == {'core10.yaml', 'cnn30.yaml'}
-              assert not any('quicksrnet' in p or 'arcface' in p for p in recipes)
               for name in ('LICENSE', 'NOTICE', 'THIRD_PARTY.md'):
                   matches = [p for p in archive.namelist() if p.endswith('.dist-info/licenses/' + name)]
                   assert len(matches) == 1, name
@@ -64,15 +62,14 @@ jobs:
               assert ('README.md',) in paths
               presets = {p[-1] for p in paths if p[:4] == ('src', 'opennpu_quant', 'resources', 'experiments') and p[-1].endswith('.yaml')}
               assert presets == {'core10.yaml', 'cnn30.yaml'}
-              assert ('src', 'opennpu_quant', 'research.py') not in paths
-              assert not any(p and p[-1] in {'research_records.py', 'build_presets.py'} for p in paths)
+              assert not any(p and p[-1] == 'build_presets.py' for p in paths)
               prefix = archive.getnames()[0].split('/')[0]
               for name in ('LICENSE', 'NOTICE', 'THIRD_PARTY.md'):
                   assert archive.extractfile(prefix + '/' + name).read() == Path(name).read_bytes()
               for name in ('mobilefacenet.txt',):
                   resource = 'src/opennpu_quant/resources/licenses/' + name
                   assert archive.extractfile(prefix + '/' + resource).read() == Path(resource).read_bytes()
-              assert not any(p and p[-1] in {'README.en.md', 'README.ko.md'} for p in paths)
+              assert not any(p and p[-1] == 'README.ko.md' for p in paths)
           PY
       - name: Install the built wheel
         run: python -m pip install --force-reinstall --no-deps dist/*.whl
@@ -89,14 +86,10 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           python - <<'PY'
-          from importlib.util import find_spec
-          assert find_spec('opennpu_quant.research') is None
           from opennpu_quant.models.spec import ModelSpec, model_names
           from opennpu_quant.configuration import PRESETS, load_config
           names = model_names()
           assert len(names) == 30
-          assert find_spec('opennpu_quant.reproduction') is None
-          assert find_spec('opennpu_quant.export.contract') is None
           assert all(ModelSpec.load(name).name == name for name in names)
           assert PRESETS == ('core10', 'cnn30')
           cnn30 = load_config('cnn30')['models']

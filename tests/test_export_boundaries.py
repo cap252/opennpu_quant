@@ -22,6 +22,11 @@ from opennpu_quant.models.preprocess import preprocess
 from opennpu_quant.models.spec import ModelSpec
 
 
+# The exporter wraps the detector as Detector.model, so torch.onnx names the input
+# transform under /model/. This is the tensor the packaged recipe maps.
+RETINANET_TRANSFORM = "/model/transform/Unsqueeze_12_output_0"
+
+
 def head_graph(model, count=None):
     count = count or (10 if model == "retinanet_resnet50_fpn" else 4)
     nodes, tensors = [], []
@@ -34,7 +39,7 @@ def head_graph(model, count=None):
         nodes.extend(
             [
                 h.make_node("Sub", [feature, "mean"], ["centered"]),
-                h.make_node("Div", ["centered", "std"], ["normalized"]),
+                h.make_node("Div", ["centered", "std"], [RETINANET_TRANSFORM]),
             ]
         )
         tensors.append(
@@ -45,7 +50,7 @@ def head_graph(model, count=None):
         nodes.append(
             h.make_node(
                 "Conv",
-                ["normalized", "stem_w"],
+                [RETINANET_TRANSFORM, "stem_w"],
                 ["stem"],
                 name="/model/backbone/body/conv1/Conv",
             )
@@ -118,7 +123,7 @@ class ExportBoundaryTests(unittest.TestCase):
                     (package / "reference.json").write_text('{"resource": "caller"}')
                     (package / "export/__init__.py").write_text("")
                     (package / "export/worker.py").write_text(
-                        "import argparse, json, sys, worker_dependency, opennpu_quant\n"
+                        "import argparse, json, os, sys, worker_dependency, opennpu_quant\n"
                         "from pathlib import Path\n"
                         "from importlib.resources import files\n"
                         "p=argparse.ArgumentParser(); p.add_argument('model'); p.add_argument('--destination'); p.add_argument('--source-dir')\n"
@@ -126,7 +131,7 @@ class ExportBoundaryTests(unittest.TestCase):
                         "sys.path.insert(0,a.source_dir); import pinned\n"
                         "result=dict(model=a.model, dependency=worker_dependency.value, "
                         "origin=opennpu_quant.origin, resource=json.loads(files(opennpu_quant).joinpath('reference.json').read_text()), "
-                        "executable=sys.executable, sys_path=sys.path, dont_write_bytecode=sys.dont_write_bytecode, pinned=pinned.value)\n"
+                        "executable=sys.executable, sys_path=sys.path, dont_write_bytecode=sys.dont_write_bytecode, pinned=pinned.value, yolo3_config=os.environ.get('YOLOV3_CONFIG_DIR'))\n"
                         "(d/'model.json').write_text(json.dumps(result))\n"
                     )
                     upstream = root / layout / "upstream"
@@ -166,6 +171,12 @@ class ExportBoundaryTests(unittest.TestCase):
                                         source=upstream,
                                     )
                                     self.assertTrue(result["dont_write_bytecode"])
+                                    config_dir = Path(result["yolo3_config"])
+                                    self.assertEqual(
+                                        config_dir.parent,
+                                        (paths.cache / "export").resolve(),
+                                    )
+                                    config_dir.mkdir(exist_ok=True)
                                     self.assertEqual(42, result["pinned"])
                                     self.assertEqual([], list(upstream.rglob("*.pyc")))
                                     verify_source_files(upstream, {"pinned.py"})
@@ -219,6 +230,23 @@ class ExportBoundaryTests(unittest.TestCase):
             self.assertEqual(set(expected[0]), set(actual))
             for key in actual:
                 self.assertEqual(expected[0][key].tobytes(), actual[key].tobytes())
+            if name == "retinanet_resnet50_fpn":
+                # Explicit graph paths read no model.json, so the recipe must map
+                # the tensor export records and give the same feeds and outputs.
+                self.assertEqual(
+                    proof["network_input_map"], recipe["network_input_map"]
+                )
+                plain = ModelBundle(
+                    ModelSpec(recipe),
+                    {k: root / v for k, v in recipe["graphs"].items()},
+                )
+                plain_feeds, plain_metadata = plain.prepare(value, {})
+                self.assertEqual(
+                    network_feeds["images"].tobytes(), plain_feeds["images"].tobytes()
+                )
+                again = plain.finish(outputs(network, [plain_feeds])[0], plain_metadata)
+                for key in actual:
+                    self.assertEqual(actual[key].tobytes(), again[key].tobytes())
 
     def test_nanodet_sigmoid_is_after_four_raw_heads(self):
         self.check_split("nanodet_plus_m_320")

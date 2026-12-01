@@ -1,4 +1,4 @@
-"""Recovery arithmetic is shared without changing measurement or pairing rules."""
+"""Recovery arithmetic and FP32 baseline rules, shared by every report output."""
 
 import copy
 import csv
@@ -115,7 +115,8 @@ class RecoveryTests(unittest.TestCase):
 
     def test_legacy_structured_failure_reason_keeps_details_separate(self):
         from opennpu_quant.raw_report import build_report
-        from opennpu_quant.results import export_records, measurement_reason
+        from opennpu_quant.report import export_records
+        from opennpu_quant.results import measurement_reason
 
         for state in ("pending", "fail"):
             for details in (
@@ -177,7 +178,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(rows[0]["recovery_pct"])
 
     def test_all_report_outputs_share_baseline_eligibility(self):
-        from opennpu_quant.results import export_records
+        from opennpu_quant.report import export_records
 
         cases = (
             "valid",

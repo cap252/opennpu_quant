@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from opennpu_quant._io import atomic_json, object_hash, sha256
+from opennpu_quant.report import export_records
 from opennpu_quant.results import (
-    export_records,
     tables,
     normalize_scheme,
     read_records,

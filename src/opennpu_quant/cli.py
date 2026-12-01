@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import warnings
 
 from . import __version__
 from .exceptions import EXPECTED_ERRORS
@@ -83,7 +84,11 @@ def _add_report_options(parser, *, default="csv"):
         "--format",
         help=f"Comma-separated csv,tsv,json,md (default: {default})",
     )
-    parser.add_argument("--table-profile", choices=("opennpu_raw",))
+    parser.add_argument(
+        "--table-profile",
+        choices=("opennpu_raw",),
+        help="Write the 15-column raw_data (full evaluations) and raw_data.partial tables in place of the results table",
+    )
 
 
 def sample_limit(value):
@@ -143,11 +148,18 @@ def _add_run_options(run):
     )
     memory.add_argument(
         "--gpu-cache-mib",
+        dest="gpu_cache_mib",
+        metavar="MIB",
+        type=float,
+        help="Activation cache GPU budget in MiB (default: 512). Does not change adaround.window_bytes",
+    )
+    # Deprecated name of --gpu-cache-mib. It never set adaround.window_bytes.
+    memory.add_argument(
         "--gpu-window-mib",
         dest="gpu_window_mib",
         metavar="MIB",
         type=float,
-        help="Activation cache GPU budget in MiB (default: 512). Does not change adaround.window_bytes",
+        help=argparse.SUPPRESS,
     )
     memory.add_argument(
         "--no-cache",
@@ -315,8 +327,13 @@ def build_parser():
     )
     _add_report_options(report)
     report.add_argument("--output", help="Report destination (default: run folder)")
-    report.add_argument("--models")
-    report.add_argument("--conditions")
+    report.add_argument(
+        "--models", help="Comma-separated models to include (default: all in the run)"
+    )
+    report.add_argument(
+        "--conditions",
+        help="Comma-separated conditions to include (default: all in the run)",
+    )
     report.add_argument(
         "--stdout",
         choices=["tsv", "csv"],
@@ -334,7 +351,8 @@ def build_parser():
         help="Measurement records file, e.g. records.json (not a folder)",
     )
     results.add_argument(
-        "--output", help="Destination folder for CSV, TSV and JSON exports"
+        "--output",
+        help="Destination folder for the CSV, TSV, JSON and Markdown exports",
     )
     results.add_argument(
         "--stdout",
@@ -522,7 +540,7 @@ def _report(args):
 
 def _results(args):
     from .results import read_records, tables, normalize_formats
-    from .report import _publish_report
+    from .report import publish_report
 
     formats = normalize_formats(args.format)
     if args.format is not None and not args.output:
@@ -542,7 +560,7 @@ def _results(args):
         payload = read_records(args.records_json)
         rows = tables(payload["records"])[0]
         if args.output:
-            _publish_report(
+            publish_report(
                 payload["records"],
                 source,
                 args.output,
@@ -746,8 +764,7 @@ def _apply_run_overrides(config, args):
     if args.device:
         config["runtime"]["device"] = args.device
     if args.limit is not None:
-        if args.limit < 1:
-            raise ValueError("Positive limit required")
+        # sample_limit() accepts only positive counts; _run() turns "full" into None.
         config["evaluation"]["limit"] = args.limit
     if args.calibration_samples is not None:
         if args.calibration_samples < 1:
@@ -760,10 +777,20 @@ def _apply_run_overrides(config, args):
     _apply_capture_overrides(config["output"], args)
     if args.save_models:
         config["output"]["save_qdq_models"] = True
+    if args.gpu_window_mib is not None:
+        if args.gpu_cache_mib is not None:
+            raise ValueError("Use --gpu-cache-mib; --gpu-window-mib is its old name")
+        warnings.warn(
+            "--gpu-window-mib is deprecated; use --gpu-cache-mib. It sets the "
+            "activation cache GPU budget, not adaround.window_bytes",
+            FutureWarning,
+            stacklevel=2,
+        )
+        args.gpu_cache_mib = args.gpu_window_mib
     cache = config.setdefault("activation_cache", {})
     for value, field, unit, option in (
         (args.host_cache_gib, "host_bytes", 1024**3, "--host-cache-gib"),
-        (args.gpu_window_mib, "device_bytes", 1024**2, "--gpu-cache-mib"),
+        (args.gpu_cache_mib, "device_bytes", 1024**2, "--gpu-cache-mib"),
     ):
         if value is not None:
             if value < 0 or not math.isfinite(value) or not math.isfinite(value * unit):
@@ -788,6 +815,7 @@ def _evaluate_saved(args):
         "no_cache",
         "no_input_cache",
         "host_cache_gib",
+        "gpu_cache_mib",
         "gpu_window_mib",
         "save_models",
     ):

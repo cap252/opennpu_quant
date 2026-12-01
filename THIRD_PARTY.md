@@ -11,14 +11,14 @@ license notices. Dependency versions are recorded in `pyproject.toml` and
 checkpoint hashes.
 
 The Python package does not bundle upstream model repositories, trained weights
-or datasets. Model Release archives contain converted pretrained weights and
-their INT8 variants. The model assets retain their applicable license terms,
+or datasets. The model release archives contain converted pretrained weights
+and their INT8 variants. The model assets retain their applicable license terms,
 separately from this package's license. Datasets are not included in the archives.
 Exporting or quantizing a model does not itself grant redistribution rights for
 the resulting asset.
 
-The [model-notice record for this release](https://github.com/cap252/opennpu_quant/blob/v1.0.2/MODEL-NOTICES.md)
+The [model-notice record](https://github.com/cap252/opennpu_quant/blob/v1.1.0-static/MODEL-NOTICES.md)
 describes CNN30 model sources, weight-license evidence and conversion steps.
-Model archives for this release include `MODEL-NOTICES.md` and the original
-notices under `licenses/models/`. The Python package's license does not replace
-model-specific terms.
+The v1.1.0-static model archives include their copy of `MODEL-NOTICES.md` and
+the original notices under `licenses/models/`. The Python package's license does
+not replace model-specific terms.

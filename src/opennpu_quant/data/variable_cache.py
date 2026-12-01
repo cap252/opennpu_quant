@@ -12,6 +12,7 @@ from .._feeds import _VerifiedFeed, _fingerprint
 from .._io import atomic_json, object_hash, read_json, sha256
 from .._locking import cache_lock
 from .._feeds import feed_digest
+from ..exceptions import BudgetError
 
 
 def _layout(feed, names=None):
@@ -176,7 +177,7 @@ def prepare_variable_feed_cache(
                 + (directory / "manifest.json").stat().st_size
                 > max_bytes
             ):
-                raise MemoryError("Existing calibration cache exceeds its disk budget")
+                raise BudgetError("Existing calibration cache exceeds its disk budget")
             cache.reused = True
             return cache
         verify_source()
@@ -190,7 +191,7 @@ def prepare_variable_feed_cache(
             names = [e["name"] for e in layout]
             estimated += sum(e["payload_bytes"] + 4096 for e in layout)
             if estimated > max_bytes:
-                raise MemoryError("Calibration cache exceeds its disk budget")
+                raise BudgetError("Calibration cache exceeds its disk budget")
             layouts.append(layout)
             signatures.append(feed_digest(feed))
         if len(layouts) != expected_samples:
@@ -218,7 +219,7 @@ def prepare_variable_feed_cache(
                     np.save(path, np.asarray(feed[entry["name"]]), allow_pickle=False)
                     actual_bytes += path.stat().st_size
                     if actual_bytes > max_bytes:
-                        raise MemoryError("Calibration cache exceeds its disk budget")
+                        raise BudgetError("Calibration cache exceeds its disk budget")
                     tensors.append(
                         dict(
                             entry,
@@ -247,7 +248,7 @@ def prepare_variable_feed_cache(
             )
             atomic_json(temporary / "manifest.json", record)
             if actual_bytes + (temporary / "manifest.json").stat().st_size > max_bytes:
-                raise MemoryError("Calibration cache exceeds its disk budget")
+                raise BudgetError("Calibration cache exceeds its disk budget")
             VariableFeedCache(temporary, identity=identity, verify_source=verify_source)
             os.replace(temporary, directory)
             return VariableFeedCache(

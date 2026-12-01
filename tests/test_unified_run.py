@@ -1,3 +1,4 @@
+import importlib.util
 import contextlib
 import io
 from pathlib import Path
@@ -6,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from opennpu_quant._io import read_json, sha256
+from opennpu_quant.run_storage import link_model
 from opennpu_quant.runner import run
 from opennpu_quant.report import report
 from tests.test_result_reliability import fixture
@@ -50,7 +52,7 @@ class ReadOnlyReportTests(unittest.TestCase):
         import sys
         from opennpu_quant._io import atomic_json
         from tests.test_results import record
-        from tests.test_review_fixes import ReportPolicyTests
+        from tests.test_report_and_validation import ReportPolicyTests
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -126,7 +128,7 @@ class ReadOnlyReportTests(unittest.TestCase):
     def test_read_only_source_is_locked_until_report_publication(self):
         import multiprocessing as mp
         from opennpu_quant._locking import run_directory_lock
-        from tests.test_review_fixes import ReportPolicyTests
+        from tests.test_report_and_validation import ReportPolicyTests
 
         context = mp.get_context("spawn")
         with tempfile.TemporaryDirectory() as temp:
@@ -173,7 +175,7 @@ class ReadOnlyReportTests(unittest.TestCase):
 
     def test_read_only_existing_lock_is_respected_and_errors_release_locks(self):
         from opennpu_quant._locking import RunLock, run_directory_lock
-        from tests.test_review_fixes import ReportPolicyTests
+        from tests.test_report_and_validation import ReportPolicyTests
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -200,7 +202,7 @@ class ReadOnlyReportTests(unittest.TestCase):
 
 def no_generation():
     stack = contextlib.ExitStack()
-    for name in ("calibrate", "quantize", "apply_adaround"):
+    for name in ("_collect_statistics", "_rtn_from_statistics", "apply_adaround"):
         stack.enter_context(
             patch(
                 "opennpu_quant.runner." + name,
@@ -423,7 +425,7 @@ class GenerationReuseTests(unittest.TestCase):
         self.assertFalse((self.out / ".state/.generated").exists())
         self.config["evaluation"]["limit"] = 2
         with patch(
-            "opennpu_quant.runner.quantize",
+            "opennpu_quant.runner._rtn_from_statistics",
             side_effect=RuntimeError("regeneration required"),
         ):
             with self.assertRaisesRegex(RuntimeError, "regeneration required"):
@@ -446,7 +448,8 @@ class GenerationReuseTests(unittest.TestCase):
                     2 if self.config["evaluation"]["limit"] == 1 else 1
                 )
                 with patch(
-                    "opennpu_quant.runner.quantize", side_effect=RuntimeError("rebuild")
+                    "opennpu_quant.runner._rtn_from_statistics",
+                    side_effect=RuntimeError("rebuild"),
                 ):
                     with self.assertRaisesRegex(
                         ValueError if corrupt else RuntimeError,
@@ -462,7 +465,7 @@ class GenerationReuseTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.execute(force=True)
                 with patch(
-                    "opennpu_quant.runner.quantize",
+                    "opennpu_quant.runner._rtn_from_statistics",
                     side_effect=RuntimeError("regenerated"),
                 ):
                     with self.assertRaisesRegex(RuntimeError, "regenerated"):
@@ -495,12 +498,14 @@ class GenerationReuseTests(unittest.TestCase):
         weights.write_bytes(data)
         self.config["evaluation"]["limit"] = 2
         with patch(
-            "opennpu_quant.runner.quantize", side_effect=RuntimeError("rebuild")
+            "opennpu_quant.runner._rtn_from_statistics",
+            side_effect=RuntimeError("rebuild"),
         ):
             with self.assertRaisesRegex(RuntimeError, "rebuild"):
                 self.execute()
         self.assertFalse(read_json(self.out / "summary.json")["rows"][0]["complete"])
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_short_adaround_saved_before_evaluation_and_reused(self):
         policy = dict(self.config["conditions"]["pot_rtn"], adaround=True)
         self.config["conditions"] = {"pot_adaround": policy}
@@ -539,9 +544,10 @@ class GenerationReuseTests(unittest.TestCase):
         self.assertEqual(1, report(archive)["rows"][0]["samples"])
         self.assertFalse((self.out / ".state/.evaluation-transition.json").exists())
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_generation_device_depends_on_calibration_and_adaround(self):
         from opennpu_quant.runner import _ModelRun
-        from opennpu_quant.configuration import runtime, scheme_for
+        from opennpu_quant.configuration import runtime, scheme_for_condition
         from opennpu_quant.ort.config import OrtConfig
 
         def key(device, adaround=False):
@@ -557,7 +563,7 @@ class GenerationReuseTests(unittest.TestCase):
             job.ort = device
             policy = dict(self.config["conditions"]["pot_rtn"], adaround=adaround)
             return job._generation_identity(
-                policy, scheme_for(self.config, "toy", policy["scheme"])
+                policy, scheme_for_condition(self.config, "toy", "pot_rtn")
             )
 
         cpu, gpu = OrtConfig.cpu(), OrtConfig.cuda()
@@ -577,6 +583,32 @@ class GenerationReuseTests(unittest.TestCase):
             self.assertNotEqual(key(cpu, True), key(gpu, True))
             self.config["calibration"]["device"] = "run"
             self.assertNotEqual(key(cpu), key(gpu))
+
+
+class ModelLinkTests(unittest.TestCase):
+    def test_linking_a_file_again_leaves_only_the_destination(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first, second = root / "first.onnx", root / "second.onnx"
+            first.write_bytes(b"first graph")
+            second.write_bytes(b"second graph")
+            destination = root / "models" / "m" / "postprocess.onnx"
+            # Every condition links the same host graph; the last link changes it.
+            for source in (first, first, second):
+                link_model(source, destination)
+                self.assertEqual(source.read_bytes(), destination.read_bytes())
+                self.assertEqual(
+                    ["postprocess.onnx"],
+                    [path.name for path in destination.parent.iterdir()],
+                )
+            # Without hard links the file is copied, with the same result.
+            with patch("os.link", side_effect=OSError("no links")):
+                link_model(first, destination)
+            self.assertEqual(b"first graph", destination.read_bytes())
+            self.assertEqual(
+                ["postprocess.onnx"],
+                [path.name for path in destination.parent.iterdir()],
+            )
 
 
 class ReviewRecoveryTests(unittest.TestCase):

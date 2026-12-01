@@ -89,7 +89,7 @@ class ModelSpec:
             "source",
             "export",
         }
-        allowed = required | {"network_input_map"}
+        allowed = required | {"network_input_map", "calibration"}
         if not isinstance(data, dict):
             raise ValueError(f"Model recipe must be a mapping: {name}")
         missing, unknown = required - set(data), set(data) - allowed
@@ -104,10 +104,49 @@ class ModelSpec:
             or "network" not in data["graphs"]
         ):
             raise ValueError("Expected a network and optional host graphs")
-        for value in data["graphs"].values():
+        calibration = data.get("calibration")
+        if calibration is not None:
+            shape = data["input"]["shape"]
+            if (
+                not isinstance(calibration, dict)
+                or set(calibration) != {"network", "preprocess"}
+                or not isinstance(calibration["preprocess"], dict)
+                or "kind" not in calibration["preprocess"]
+            ):
+                raise ValueError("calibration needs a network and a preprocess mapping")
+            if not data["export"].get("dynamic_spatial") or any(
+                type(d) is not int for d in shape
+            ):
+                raise ValueError(
+                    "calibration applies to fixed-input recipes traced with dynamic_spatial"
+                )
+        for value in recipe_files(data):
             if Path(value).is_absolute() or ".." in Path(value).parts:
                 raise ValueError("Unsafe graph path")
         return cls(data)
+
+
+def recipe_files(recipe):
+    """Graph files of an exported model folder, the calibration network included."""
+    names = list(recipe["graphs"].values())
+    if "calibration" in recipe:
+        names.append(recipe["calibration"]["network"])
+    return names
+
+
+def calibration_recipe(recipe):
+    """Recipe of the calibration network: the traced network with symbolic spatial axes,
+    read with the source preprocessing instead of the fixed input's padding."""
+    derived = {k: v for k, v in recipe.items() if k != "calibration"}
+    spatial = (2, 3) if recipe["input"]["layout"] == "NCHW" else (1, 2)
+    shape = list(recipe["input"]["shape"])
+    shape[spatial[0]], shape[spatial[1]] = "height", "width"
+    derived.update(
+        input=dict(recipe["input"], shape=shape),
+        graphs={"network": recipe["calibration"]["network"]},
+        preprocess=recipe["calibration"]["preprocess"],
+    )
+    return derived
 
 
 def model_names():
@@ -130,6 +169,9 @@ PREPROCESS_LAYOUT = {
             "nanodet",
             "unet_letterbox",
             "mmseg_resize",
+            "mmseg_letterbox",
+            "yolov5_letterbox",
+            "yolov7_letterbox",
             "yolox",
             "letterbox_dynamic",
             "aligned_face",

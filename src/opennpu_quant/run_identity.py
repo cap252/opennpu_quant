@@ -83,6 +83,7 @@ def generated_model(
     evaluation_runtime,
     activation_cache,
     request,
+    source_inputs=None,
 ):
     return object_hash(
         [
@@ -102,6 +103,7 @@ def generated_model(
             evaluation_runtime,
             activation_cache,
             request,
+            source_inputs,
         ]
     )
 

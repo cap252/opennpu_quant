@@ -1,4 +1,5 @@
-"""F03: custom code has no closed dependency boundary; never reuse its feeds."""
+"""Input feed caches: custom preprocessing is never cached, and built-in caches
+follow their settings and dependencies."""
 
 import sys
 import json
@@ -92,7 +93,7 @@ class PreprocessingReliabilityTests(unittest.TestCase):
             self.assertEqual({"fp32", "pot_rtn"}, set(states))
             self.assertTrue(all(s["state"] == "completed" for s in states.values()))
 
-    def test_f03_same_name_body_helper_and_global_changes_refuse_cache(self):
+    def test_same_name_body_helper_and_global_changes_refuse_cache(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             paths, _ = fixture(root)

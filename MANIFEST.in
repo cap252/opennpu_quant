@@ -1,7 +1,6 @@
-include setup.sh README.md LICENSE NOTICE THIRD_PARTY.md release-v1.0.2.sha256
+include setup.sh README.md LICENSE NOTICE THIRD_PARTY.md release-v1.1.0-static.sha256
 recursive-include requirements *.txt
 prune .github
 prune docs
 prune tests
 prune tools
-prune research

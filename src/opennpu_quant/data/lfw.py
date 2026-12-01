@@ -167,7 +167,7 @@ def read_annotations(root):
 
 
 def download_inputs(root):
-    from ..export.download import download, extract_archive
+    from .._download import download, extract_archive
 
     root.mkdir(parents=True, exist_ok=True)
     download(

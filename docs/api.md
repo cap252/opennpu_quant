@@ -45,6 +45,8 @@ save_model(result.model, "workspace/api-demo.onnx")
 
 `calibrate` returns activation statistics in `stats`. `Scheme` selects the quantization settings, and `quantize` uses the model and statistics to create the QDQ model in `result.model`. `save_model` writes it to `workspace/api-demo.onnx` and creates the parent directory if needed. This example creates a model. Measuring its accuracy is a separate evaluation step.
 
+`save_model` returns a receipt with a SHA256 for the named file. Concurrent calls to the same destination each return the hash of their own serialized model. The last completed replacement determines which file a subsequent reader sees.
+
 ## Prepare calibration inputs
 
 `feeds` supplies the input data used for calibration. Each item is a dictionary mapping model input names to NumPy arrays. In the example, `"images"` matches the model's input name, and each array has shape `[1, 4]` and dtype `float32`. For your own model, provide representative calibration data with the preprocessing, input names, shapes and dtypes that the model expects. Calibration does not need ground-truth labels.
@@ -86,7 +88,7 @@ These steps create the dataset manifest at `workspace/data/coco/manifest.json` a
 
 `ModelSpec` loads the model settings, `ModelBundle` opens its ONNX files, and `Dataset` reads the prepared data manifest. Together they provide the `bundle` and `dataset` used below.
 
-`resolve` selects the model's existing evaluation behavior. Its `.postprocess` attribute gives us the default Python postprocessing function. `ModelEvaluator` connects the replacement function to the model's existing metric. Import these helpers from the module paths shown in the example.
+`resolve` selects the model's existing evaluation behavior. Its `.postprocess` attribute is the default Python postprocessing function. `ModelEvaluator` connects the replacement function to the model's existing metric. Import these helpers from the module paths shown in the example.
 
 This example keeps detections with a score of at least `0.25`. Adjust that filtering step to try your own postprocessing.
 
@@ -142,4 +144,4 @@ Keep these arguments unchanged and return the modified predictions. Calling the 
 
 Classification ranking and LFW pair verification use dedicated evaluators, so they do not support this postprocessing replacement. To change their behavior, provide your own evaluator to `evaluate(..., evaluator=...)`. An evaluator starts a measurement with `reset`, processes each output and sample with `update`, and returns the metrics with `finalize`.
 
-Each evaluation with custom postprocessing is treated as a new experiment. The tool cannot automatically verify that user-written code is unchanged, so it does not reuse these results or treat them as reproduction of the original measurements. The result records `reusable: false` and `original_reproduction_eligible: false`. Pass the function from Python. CLI and YAML configuration do not load custom postprocessing functions.
+Each evaluation with custom postprocessing is treated as a new experiment. The tool cannot automatically verify that user-written code is unchanged, so it does not reuse these results. The result records `reusable: false` and `original_reproduction_eligible: false`. Pass the function from Python. CLI and YAML configuration do not load custom postprocessing functions.

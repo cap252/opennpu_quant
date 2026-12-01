@@ -28,7 +28,7 @@ class CacheTests(unittest.TestCase):
             device="cpu",
         )
         timings = {}
-        with impl._torch_policy(torch, cfg, "cpu"):
+        with impl._torch_policy(torch, "cpu"):
             codes, detail = impl._fit_layer(
                 row,
                 model,
@@ -45,7 +45,7 @@ class CacheTests(unittest.TestCase):
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch"),
-        "Optional AdaRound Torch dependency is unavailable",
+        "Torch is not installed",
     )
     def test_cache_preserves_codes_and_errors_for_gemm_and_group_conv(self):
         import torch
@@ -86,7 +86,7 @@ class CacheTests(unittest.TestCase):
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch"),
-        "Optional AdaRound Torch dependency is unavailable",
+        "Torch is not installed",
     )
     def test_changed_replayed_feed_rejected_even_after_cache_fill(self):
         from unittest.mock import patch
@@ -106,7 +106,7 @@ class CacheTests(unittest.TestCase):
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch"),
-        "Optional AdaRound Torch dependency is unavailable",
+        "Torch is not installed",
     )
     def test_no_cross_layer_or_call_cache_and_budget_still_enforced(self):
         _, _, first = self.fit(toy_model(), feeds, ActivationCacheConfig())
@@ -117,7 +117,7 @@ class CacheTests(unittest.TestCase):
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch"),
-        "Optional AdaRound Torch dependency is unavailable",
+        "Torch is not installed",
     )
     def test_public_api_frozen_encoding_resume_and_policy_invalidation(self):
         import tempfile
@@ -186,7 +186,7 @@ class CacheTests(unittest.TestCase):
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch"),
-        "Optional AdaRound Torch dependency is unavailable",
+        "Torch is not installed",
     )
     def test_device_admission_and_allocation_failure_fall_back(self):
         import torch

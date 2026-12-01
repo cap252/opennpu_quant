@@ -16,8 +16,10 @@ import numpy as np
 import onnx
 from onnx import helper, numpy_helper
 from opennpu_quant._io import object_hash, atomic_json, read_json, sha256, now
+from opennpu_quant.exceptions import BudgetError
 from opennpu_quant.graph.model import load_model, model_identity
 from opennpu_quant.ort.session import create_session, environment
+from .bindings import record_bindings
 from .calibration import feed_digest
 from .config import AdaroundConfig
 from .parameters import parameter_identity, verify_parameters
@@ -79,6 +81,7 @@ def _targets(original, quantized, audit):
     """
     values = _initializer_values(quantized)
     source_values = _initializer_values(original)
+    source_inputs = {value.name for value in original.graph.input}
     producers = {name: n for n in quantized.graph.node for name in n.output}
     consumers = {}
     for node in quantized.graph.node:
@@ -89,6 +92,20 @@ def _targets(original, quantized, audit):
         index = row["node"]
         source = original.graph.node[index]
         attributes(source)
+        unsupported = [
+            name
+            for name in source.input[1:3]
+            if name and (name in source_inputs or name not in source_values)
+        ]
+        if unsupported:
+            raise ValueError(
+                "AdaRound requires weights and biases stored in graph.initializer "
+                "and absent from graph.input; "
+                f"{source.op_type} {source.name!r} has unsupported parameter(s) "
+                f"{unsupported!r}. For fixed parameters, materialize Constant outputs "
+                "as initializers and remove any graph.input entries before "
+                "recalibrating and quantizing."
+            )
         dq_name = "__matrix_w" + str(index) + "_DequantizeLinear"
         found = [n for n in quantized.graph.node if n.name == dq_name]
         if len(found) != 1:
@@ -205,6 +222,9 @@ def _prefix(model, outputs):
         [v for v in inferred.graph.input if v.name in needed],
         [info[v] for v in dict.fromkeys(outputs)],
         [v for v in inferred.graph.initializer if v.name in needed],
+        sparse_initializer=[
+            v for v in inferred.graph.sparse_initializer if v.values.name in needed
+        ],
     )
     inferred.graph.CopyFrom(graph)
     onnx.checker.check_model(inferred)
@@ -268,7 +288,7 @@ class _Replay:
 
 
 @contextmanager
-def _torch_policy(torch, config, device):
+def _torch_policy(torch, device):
     old = (
         torch.are_deterministic_algorithms_enabled(),
         torch.backends.cuda.matmul.allow_tf32,
@@ -276,6 +296,7 @@ def _torch_policy(torch, config, device):
         torch.backends.cudnn.benchmark,
         torch.backends.cudnn.deterministic,
     )
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     workspace = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
     if device == "cuda" and workspace not in (None, ":4096:8", ":16:8"):
         raise ValueError("Incompatible CUBLAS_WORKSPACE_CONFIG")
@@ -291,7 +312,7 @@ def _torch_policy(torch, config, device):
         try:
             yield
         finally:
-            torch.use_deterministic_algorithms(old[0])
+            torch.use_deterministic_algorithms(old[0], warn_only=warn_only)
             torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = (
                 old[1:3]
             )
@@ -383,6 +404,14 @@ def _backward_regularizer(
             gradient[start:end].add_(derivative)
 
 
+def reconstruction_loss(output, target, node):
+    """Squared error summed over the output channels and averaged over the other axes.
+
+    This is the AIMET reconstruction loss; the regularizer weight is set against it.
+    """
+    return (output - target).square().sum(dim=channel_axis(node)).mean()
+
+
 def _assert_parity(actual, expected, config, label):
     if (
         actual.shape != expected.shape
@@ -391,15 +420,24 @@ def _assert_parity(actual, expected, config, label):
         or not np.isfinite(expected).all()
     ):
         raise ValueError(f"Torch/ORT {label} structural parity failed")
-    if np.allclose(actual, expected, atol=config.atol, rtol=config.rtol):
-        return None
     maximum = float(
         np.abs(actual.astype(np.float64) - expected.astype(np.float64)).max(initial=0)
     )
-    evidence = dict(label=label, max_abs=maximum, atol=config.atol, rtol=config.rtol)
+    # Torch and ORT kernels sum in different orders. Their FP32 rounding differences grow
+    # with the magnitude of the summed terms, not of each output, and an output near zero
+    # can come from terms in the hundreds. Every element therefore gets the tolerance of
+    # the largest expected magnitude. A wrong padding, stride, layout or bias still
+    # differs by far more than that.
+    bound = config.atol + config.rtol * float(np.abs(expected).max(initial=0))
+    if maximum <= bound:
+        return None
+    evidence = dict(
+        label=label, max_abs=maximum, bound=bound, atol=config.atol, rtol=config.rtol
+    )
     if config.validation == "strict":
         raise ValueError(
-            f"Torch/ORT {label} parity failed (max_abs={maximum}, atol={config.atol}, rtol={config.rtol})"
+            f"Torch/ORT {label} parity failed (max_abs={maximum}, bound={bound}, "
+            f"atol={config.atol}, rtol={config.rtol})"
         )
     return evidence
 
@@ -482,7 +520,7 @@ def _fit_layer(
                 pair = x.nbytes + y.nbytes
                 max_pair = max(max_pair, pair)
                 if pair > config.window_bytes:
-                    raise MemoryError(
+                    raise BudgetError(
                         f"Activation pair {pair} exceeds window budget {config.window_bytes}"
                     )
                 if used + pair > config.window_bytes:
@@ -514,7 +552,7 @@ def _fit_layer(
             pair = x.nbytes + y.nbytes
             max_pair = max(max_pair, pair)
             if pair > config.window_bytes:
-                raise MemoryError(
+                raise BudgetError(
                     f"Activation pair {pair} exceeds window budget {config.window_bytes}"
                 )
             if used + pair > config.window_bytes:
@@ -591,7 +629,7 @@ def _fit_layer(
             x, y = items[i]
             codes = rounding_codes(alpha, floor, active, hard=False)
             output = operation(student, tensor(x), codes * scale, bias)
-            loss = (output - tensor(y)).square().sum(dim=channel_axis(student)).mean()
+            loss = reconstruction_loss(output, tensor(y), student)
             if not torch.isfinite(loss):
                 raise ValueError("Nonfinite AdaRound reconstruction loss")
             (loss / config.batch_size).backward()
@@ -671,6 +709,113 @@ def _replace_codes(model, name, array):
     tensor.CopyFrom(numpy_helper.from_array(array, name))
 
 
+def _value(tensor):
+    return tensor.data_type, tuple(tensor.dims), numpy_helper.to_array(tensor).tobytes()
+
+
+def _encoded_inputs(model):
+    """{operator name: {input index: (codes, scale, zero point)}} of constant DQ inputs.
+
+    Encoded initializer names carry node indices, which differ between a traced network and
+    its folded network. Operator names survive the fold, so they pair the parameters.
+    """
+    producers = {name: n for n in model.graph.node for name in n.output}
+    values = {v.name: v for v in model.graph.initializer}
+    rows = {}
+    for node in model.graph.node:
+        row = {}
+        for index, name in enumerate(node.input):
+            dq = producers.get(name)
+            if dq is not None and dq.op_type == "DequantizeLinear":
+                if dq.input[0] in values:
+                    row[index] = tuple(values[n] for n in dq.input)
+        if row:
+            if not node.name or node.name in rows:
+                raise ValueError(
+                    "Encoded operators need distinct names: " + repr(node.name)
+                )
+            rows[node.name] = row
+    return rows
+
+
+def _encodings(model):
+    """Values of every activation encoding and every encoded operator input."""
+    values = {v.name: v for v in model.graph.initializer}
+    activations = {
+        n.input[0]: [_value(values[name]) for name in n.input[1:]]
+        for n in model.graph.node
+        if n.op_type == "QuantizeLinear" and n.input[0] not in values
+    }
+    inputs = {
+        name: {i: [_value(t) for t in dq] for i, dq in row.items()}
+        for name, row in _encoded_inputs(model).items()
+    }
+    return activations, inputs
+
+
+def transfer_codes(network, target, source_rtn, source):
+    """Carry an AdaRound result of the calibration network to the network it was folded into.
+
+    target and source_rtn are the RTN results of the inferred FP32 network and of the
+    calibration network from the same statistics. Their activation encodings and the encoded
+    inputs of each operator, paired by operator name, must have equal values. The weight
+    codes that AdaRound changed in source then replace the target's codes. Encodings,
+    biases and the graph stay the target's, and the audit records that AdaRound ran on the
+    calibration network.
+    """
+    from .api import QuantizationResult
+    from .engine import layout, verify
+
+    if _encodings(target.model) != _encodings(source_rtn.model):
+        raise ValueError(
+            "The calibration network's RTN graph differs from the network's"
+        )
+    own, fitted = _encoded_inputs(target.model), _encoded_inputs(source.model)
+    model = copy.deepcopy(target.model)
+    for name, row in _encoded_inputs(source_rtn.model).items():
+        if 1 in row and _value(fitted[name][1][0]) != _value(row[1][0]):
+            codes = numpy_helper.to_array(fitted[name][1][0])
+            _replace_codes(model, own[name][1][0].name, codes)
+    # Layer evidence names the calibration network's nodes. Operator names pair them with
+    # the network's node indices and encoded weights.
+    indices = {node.name: index for index, node in enumerate(network.graph.node)}
+    training = source.audit["adaround"]
+    audit = copy.deepcopy(target.audit)
+    audit["adaround"] = dict(
+        training,
+        layers=[
+            dict(
+                layer,
+                node=indices[layer["name"]],
+                encoded_weight=own[layer["name"]][1][0].name,
+            )
+            for layer in training["layers"]
+        ],
+        dynamic_matmul=[
+            dict(row, node=indices[row["name"]]) for row in training["dynamic_matmul"]
+        ],
+        network="calibration",
+        initial_parameter_identity=audit["parameter_identity"],
+        final_parameter_identity=parameter_identity(model),
+    )
+    audit["parameter_identity"] = audit["adaround"]["final_parameter_identity"]
+    record_bindings(model, audit)
+    config = source.config
+    audit["scheme"] = config.scheme()
+    verify_parameters(model, audit)
+    plan = layout(
+        network,
+        config.scope,
+        quantizer_sharing=config.quantizer_sharing,
+        placement=config.placement,
+        fuse_activations=config.fuse_activations,
+    )
+    plan["raw_aliases"] = audit.get("raw_aliases", {})
+    verify(network, model, plan, config.scheme())
+    onnx.checker.check_model(model, full_check=True)
+    return QuantizationResult(model, config, target.range_identity, audit)
+
+
 def apply_adaround(
     fp32_model,
     quantized_result,
@@ -747,10 +892,14 @@ def _apply_adaround(
     if ort.optimization != "ORT_DISABLE_ALL":
         raise ValueError("AdaRound requires ORT_DISABLE_ALL")
     original, model = load_model(fp32_model), load_model(quantized_result.model)
-    if quantized_result.audit.get("source_model_identity") != model_identity(original):
+    source_identity = model_identity(original)
+    if quantized_result.audit.get("source_model_identity") != source_identity:
         raise ValueError(
             "RTN source identity missing or mismatched; regenerate with quantize()"
         )
+    from .engine import _constant_tensor_names, infer_model, layout, verify
+
+    original = infer_model(original)
     verify_parameters(model, quantized_result.audit)
     rows = _targets(original, model, quantized_result.audit)
     if not rows:
@@ -783,7 +932,7 @@ def _apply_adaround(
     )
     identity = object_hash(
         [
-            model_identity(original),
+            source_identity,
             model_identity(model),
             config.to_dict(),
             samples_identity,
@@ -855,7 +1004,7 @@ def _apply_adaround(
                 ),
             )
 
-    with _torch_policy(torch, config, device):
+    with _torch_policy(torch, device):
         for row in rows[len(completed) :]:
             status(row, 0, "running")
             try:
@@ -920,7 +1069,9 @@ def _apply_adaround(
                 status(row, 0, "interrupted_or_failed")
                 raise
     audit = copy.deepcopy(quantized_result.audit)
-    initializer_names = {tensor.name for tensor in original.graph.initializer}
+    final_parameters = parameter_identity(model)
+    record_bindings(model, audit)
+    constant_tensors = _constant_tensor_names(original)
     audit["adaround"] = dict(
         config=config.to_dict(),
         identity=identity,
@@ -930,27 +1081,31 @@ def _apply_adaround(
         layers=completed,
         environment=torch_env,
         initial_parameter_identity=audit["parameter_identity"],
-        final_parameter_identity=parameter_identity(model),
+        final_parameter_identity=final_parameters,
         changed_codes=sum(r["changed_codes"] for r in completed),
         state="completed",
         dynamic_matmul=[
             dict(node=i, name=n.name, reason="no constant weight")
             for i, n in enumerate(original.graph.node)
-            if n.op_type == "MatMul" and n.input[1] not in initializer_names
+            if n.op_type == "MatMul" and n.input[1] not in constant_tensors
         ],
         scale_selection_audit="unchanged RTN scale-selection evidence; weight MSE candidates precede AdaRound",
     )
     if activation_cache is not None:
         audit["adaround"]["activation_cache_config"] = asdict(activation_cache)
-    audit["parameter_identity"] = parameter_identity(model)
+    audit["parameter_identity"] = final_parameters
     qconfig = replace(quantized_result.config, adaround=config)
     audit["scheme"] = qconfig.scheme()
     verify_parameters(model, audit)
-    from .engine import infer_model, layout, verify
-
-    inferred = infer_model(original)
-    plan = layout(inferred, qconfig.scope)
+    # Preserve the exact RTN boundary policy, including explicit legacy fusion.
+    plan = layout(
+        original,
+        qconfig.scope,
+        quantizer_sharing=qconfig.quantizer_sharing,
+        placement=qconfig.placement,
+        fuse_activations=qconfig.fuse_activations,
+    )
     plan["raw_aliases"] = audit.get("raw_aliases", {})
-    verify(inferred, model, plan, qconfig.scheme())
+    verify(original, model, plan, qconfig.scheme())
     onnx.checker.check_model(model, full_check=True)
     return QuantizationResult(model, qconfig, quantized_result.range_identity, audit)

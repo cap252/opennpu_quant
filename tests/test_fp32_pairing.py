@@ -7,7 +7,7 @@ from opennpu_quant._io import read_json
 from opennpu_quant.results import tables
 
 
-class FinalEvidenceTests(unittest.TestCase):
+class FP32PairingTests(unittest.TestCase):
     def test_real_decode_and_evaluation_settings_reject_old_fp32_pair(self):
         import onnx
         from onnx import helper as h

@@ -1,7 +1,8 @@
+from contextlib import contextmanager
 import hashlib
 import json
 import math
-import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,10 +40,19 @@ def read_yaml(path):
         ) from None
 
 
+@contextmanager
+def staged_file(path):
+    """Publish one complete file, isolating simultaneous writers to the same path."""
+    path = Path(path)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".opennpu-") as directory:
+        candidate = Path(directory) / path.name
+        yield candidate
+        candidate.replace(path)
+
+
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".pending")
 
     def finite_json(v):
         if isinstance(v, float) and (not math.isfinite(v)):
@@ -53,12 +63,18 @@ def atomic_json(path, value):
             return [finite_json(item) for item in v]
         return v
 
-    temporary.write_text(
+    atomic_text(
+        path,
         json.dumps(finite_json(value), ensure_ascii=False, indent=2, allow_nan=False)
         + "\n",
         encoding="utf-8",
     )
-    os.replace(temporary, path)
+
+
+def atomic_text(path, text, encoding):
+    """Publish a complete text file in the destination filesystem."""
+    with staged_file(path) as candidate:
+        candidate.write_text(text, encoding=encoding)
 
 
 def sha256(path):

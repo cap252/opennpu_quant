@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from ._io import read_json, read_yaml
-from .configuration import _mapping, _integer, _boolean, check_device
+from ._validation import check_boolean, check_device, check_integer, check_mapping
 
 
 def name(value):
@@ -27,7 +27,7 @@ def relative(root, value):
 def load(path):
     path = Path(path).resolve()
     config = read_yaml(path)
-    _mapping(
+    check_mapping(
         config,
         "evaluation config",
         allowed={
@@ -49,7 +49,7 @@ def load(path):
         raise ValueError("source must name a model catalog")
     catalog_path = (path.parent / config["source"]).resolve()
     catalog = read_json(catalog_path)
-    _mapping(
+    check_mapping(
         catalog,
         "catalog",
         allowed={"schema_version", "models"},
@@ -57,18 +57,18 @@ def load(path):
     )
     if type(catalog["schema_version"]) is not int or catalog["schema_version"] != 1:
         raise ValueError("Unsupported model catalog version")
-    _mapping(catalog["models"], "catalog.models")
+    check_mapping(catalog["models"], "catalog.models")
     if not catalog["models"]:
         raise ValueError("Catalog must contain models")
     for model, row in catalog["models"].items():
         name(model)
-        _mapping(
+        check_mapping(
             row,
             model,
             allowed={"recipe", "host_graphs", "variants", "defaults", "output_aliases"},
             required={"recipe", "variants", "defaults"},
         )
-        _mapping(
+        check_mapping(
             row["recipe"],
             model + ".recipe",
             required={
@@ -88,7 +88,7 @@ def load(path):
 
         ModelSpec(row["recipe"])
         aliases = row.get("output_aliases", {})
-        _mapping(aliases, model + ".output_aliases")
+        check_mapping(aliases, model + ".output_aliases")
         if any(
             not isinstance(alias, str)
             or not alias
@@ -97,7 +97,7 @@ def load(path):
             for alias, target in aliases.items()
         ):
             raise ValueError("output_aliases requires nonempty string names")
-        _mapping(
+        check_mapping(
             row.get("host_graphs", {}),
             model + ".host_graphs",
             allowed={"preprocess", "postprocess"},
@@ -106,11 +106,11 @@ def load(path):
             raise ValueError("Catalog graph roles differ from the recipe")
         if row["recipe"].get("name") != model:
             raise ValueError("Catalog recipe name differs from model")
-        _mapping(row["variants"], model + ".variants")
-        _mapping(row["defaults"], model + ".defaults")
+        check_mapping(row["variants"], model + ".variants")
+        check_mapping(row["defaults"], model + ".defaults")
         for condition, variant in row["variants"].items():
             name(condition)
-            _mapping(
+            check_mapping(
                 variant,
                 model + "." + condition,
                 allowed={"network", "scheme", "adaround", "runtime"},
@@ -121,19 +121,15 @@ def load(path):
             if variant["scheme"] is not None:
                 from .quant.scheme import Scheme
 
-                _mapping(
+                check_mapping(
                     variant["scheme"],
                     "variant.scheme",
                     allowed={f.name for f in fields(Scheme)},
                 )
-                try:
-                    Scheme(**variant["scheme"])
-                except (TypeError, AttributeError) as error:
-                    raise ValueError("Invalid variant quantization scheme") from error
             if variant.get("adaround") is not None:
-                _mapping(variant["adaround"], "variant.adaround")
+                check_mapping(variant["adaround"], "variant.adaround")
             for desc in [variant["network"], *row.get("host_graphs", {}).values()]:
-                _mapping(
+                check_mapping(
                     desc,
                     "graph",
                     allowed={"path", "sha256", "external_data"},
@@ -144,7 +140,7 @@ def load(path):
                     "[0-9a-f]{64}", desc["sha256"]
                 ):
                     raise ValueError("Graph requires a SHA256 digest")
-                _mapping(desc.get("external_data", {}), "graph.external_data")
+                check_mapping(desc.get("external_data", {}), "graph.external_data")
                 for location, digest in desc.get("external_data", {}).items():
                     relative(
                         relative(catalog_path.parent, desc["path"]).parent, location
@@ -154,9 +150,9 @@ def load(path):
                     ):
                         raise ValueError("External weights require a SHA256 digest")
             options = variant.get("runtime", {})
-            _mapping(options, "variant.runtime", allowed={"gpu_mem_limit"})
+            check_mapping(options, "variant.runtime", allowed={"gpu_mem_limit"})
             if "gpu_mem_limit" in options:
-                _integer(options["gpu_mem_limit"], "gpu_mem_limit", 1)
+                check_integer(options["gpu_mem_limit"], "gpu_mem_limit", 1)
         for alias, target in row["defaults"].items():
             name(alias)
             if not isinstance(target, str) or target not in row["variants"]:
@@ -167,27 +163,44 @@ def load(path):
     config.setdefault("models", list(catalog["models"]))
     config.setdefault("conditions", "defaults")
     config.setdefault("runtime", {"device": "cuda:0"})
-    _mapping(config["runtime"], "runtime", allowed={"device"})
+    check_mapping(config["runtime"], "runtime", allowed={"device"})
     check_device(config["runtime"].get("device", "cuda:0"), "runtime.device")
     config.setdefault("evaluation", {})
-    _mapping(config["evaluation"], "evaluation", allowed={"limit", "profiles"})
+    check_mapping(config["evaluation"], "evaluation", allowed={"limit", "profiles"})
     config["evaluation"].setdefault("limit", None)
     if config["evaluation"]["limit"] == "full":
         config["evaluation"]["limit"] = None
     if config["evaluation"]["limit"] is not None:
-        _integer(config["evaluation"]["limit"], "evaluation.limit", 1)
-    _mapping(config["evaluation"].get("profiles", {}), "evaluation.profiles")
+        check_integer(config["evaluation"]["limit"], "evaluation.limit", 1)
+    check_mapping(config["evaluation"].get("profiles", {}), "evaluation.profiles")
     config.setdefault("output", {})
-    _mapping(
+    check_mapping(
         config["output"],
         "output",
         allowed={"save_predictions", "raw_samples", "raw_sample_ids", "raw_max_bytes"},
     )
-    _boolean(config["output"].get("save_predictions", False), "output.save_predictions")
+    check_boolean(
+        config["output"].get("save_predictions", False), "output.save_predictions"
+    )
     from .evaluation.capture import settings
 
     settings(config["output"])
-    return config, catalog, catalog_path.parent
+    return config, resolve_schemes(catalog), catalog_path.parent
+
+
+def resolve_schemes(catalog):
+    """Give loaded and in-memory catalogs the same persisted policy defaults."""
+    from .quant.scheme import Scheme
+
+    result = deepcopy(catalog)
+    for definition in result["models"].values():
+        for variant in definition["variants"].values():
+            if variant["scheme"] is not None:
+                try:
+                    variant["scheme"] = Scheme.from_dict(variant["scheme"]).to_dict()
+                except (TypeError, AttributeError) as error:
+                    raise ValueError("Invalid variant quantization scheme") from error
+    return result
 
 
 def _validate_profiles(config, catalog):

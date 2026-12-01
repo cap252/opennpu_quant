@@ -1,29 +1,14 @@
 # Run experiments
 
-`opennpu-quant run` creates and evaluates INT8 models from an experiment config, or evaluates existing ONNX files from an evaluation config. This guide continues from the [quick start](../README.md#quick-start).
+`opennpu-quant run` creates and evaluates INT8 models from a generation config, or evaluates existing ONNX files from an evaluation config ([Terms](README.md#terms)). This guide continues from the [quick start](../README.md#quick-start).
 
 ## Choose an experiment
 
-Select a packaged preset or your own YAML/JSON experiment file with `-c`:
-
-| Preset | Models | Conditions | Data |
-|---|---|---|---|
-| `core10` (default) | 10 core models | `fp32`, `pot_*`, `float_*`, `sym_pot_*` | Full validation sets |
-| `cnn30` | 30 models, including core10 | `fp32`, `pot_*`, `float_*`, `sym_pot_*` | Full validation sets |
+Select a packaged preset or your own YAML/JSON generation config with `-c`. The default `core10` preset covers 10 models and `cnn30` all 30, each with FP32 and six INT8 conditions: the `pot`, `float` and `sym_pot` schemes with RTN or AdaRound. [Start with a preset](configuration.md#start-with-a-preset) lists the presets and schemes.
 
 The full-evaluation presets use `evaluation.limit: null`. An explicit numeric limit also covers the full dataset when it includes every evaluation sample. The [model reference](model-reference.md#model-groups) lists which models belong to `core10` and `cnn30`.
 
-Each INT8 condition combines a scheme with RTN (`_rtn`) or AdaRound (`_adaround`):
-
-| Scheme | Activations | Weights | Scales |
-|---|---|---|---|
-| `pot` | Asymmetric, per-tensor | Per-channel | `pot_ceil` |
-| `float` | Asymmetric, per-tensor | Per-channel | `float` |
-| `sym_pot` | Symmetric, per-tensor | Per-tensor | `pot_ceil` |
-
-`float` means INT8 with unconstrained scales, not FP32.
-
-To change settings, copy a preset as shown in [Example: change a percentile](configuration.md#example-change-a-percentile). Presets specify a percentile for each model and condition. [Original per-model settings](model-reference.md#original-per-model-settings) lists these values and the remaining differences from recorded settings.
+To change settings, copy a preset as shown in [Example: change a percentile](configuration.md#example-change-a-percentile). Presets specify a percentile for each model and condition. [Per-model settings](model-reference.md#per-model-settings) lists these values.
 
 ## Run fixed models
 
@@ -40,9 +25,9 @@ This path uses existing ONNX models and does not export, calibrate or train. See
 ## Select models, conditions and samples
 
 - `--models` selects packaged or locally defined models. When adding a model to an experiment, provide its per-model percentile settings as described in [Add a custom model](models-and-data.md#add-a-custom-model). `--conditions` selects defined conditions. Generation configs prepend FP32 only when it was omitted, otherwise preserving your order. Evaluation configs use exactly the requested conditions and put FP32 first only when you selected it.
-- `--limit` sets the number of evaluation samples. For LFW it counts pairs, and the full manifest and at least 6,000 pairs are required. A smaller request stops before any model calibrates or infers.
+- `--limit` sets the number of evaluation samples, and `--limit full` selects the whole validation set. For LFW it counts pairs, and the full manifest and at least 6,000 pairs are required. A smaller request stops before any model calibrates or infers.
 - `--calibration-samples` sets the number of calibration inputs separately.
-- `--dry-run` performs no inference. Generation configs validate settings, including the LFW limit, and print the effective settings, resolved percentiles and paths without checking model or dataset availability. Evaluation configs check preparation, print the selected condition IDs and exit with code 1 if any condition failed or remains pending.
+- `--dry-run` performs no inference. Generation configs validate settings, including the LFW limit, and print the effective settings, resolved percentiles and paths without checking model or dataset availability. Evaluation configs check preparation, print each selected condition's preparation state and exit with code 1 if any condition failed or remains pending.
 
 [Command-line overrides](configuration.md#command-line-overrides) lists the other options, such as AdaRound steps and cache sizes.
 
@@ -52,9 +37,11 @@ For generation configs, use the same model and data directories for preparation 
 
 The main presets run `network.onnx` on `cuda:0`. An experiment file sets the device with `runtime.device`, and `--device` overrides it. CPU host graphs and postprocessing always run on the CPU, also during GPU execution.
 
+An ONNX Runtime version other than the verified 1.20.2 prints a warning and the run continues. Add `--strict-versions` to make it an error. A generation config then stops before any work with exit code 2. An evaluation config records each condition as `failed` and exits with code 1.
+
 ## Evaluate an existing ONNX model
 
-If `<models-dir>/resnet18/network.onnx` and the ImageNet manifest already exist, skip the export. Models with CPU host graphs also need those files and their recipe mappings. Replace the paths with your bundle and data locations.
+If `<models-dir>/resnet18/network.onnx` and the ImageNet manifest already exist, skip the export. Models with CPU host graphs also need those graph files and the network input map from `model.json` or the recipe. Replace the paths with your bundle and data locations.
 
 ```bash
 opennpu-quant run -c core10 --models resnet18 --conditions fp32 \
@@ -80,6 +67,8 @@ A run first verifies its settings, model bundle and dataset. FP32 conditions go 
 
 `.state/status.json` tracks each model and condition as `pending`, `running`, `completed`, `reused`, `failed` or `interrupted`, together with any error. `interrupted` means the run was stopped, for example with Ctrl-C. In evaluation configs, a missing file during preparation leaves the condition `pending`. Other errors mark the condition `failed`. A directory lock keeps two runs from writing to the same run directory. Reports are refreshed after each condition in evaluation configs, after each model in generation configs, at the end and after a failure.
 
+For each model, the generation runner checks for foldable Conv operators before its first evaluation if any selected condition needs a new NPU QDQ. During the scan, `.state/status.json` records `state: running` and `phase: folding` on the quantized condition. A successful scan clears the phase and returns the condition to `pending` until its scheduled evaluation. A failed or interrupted scan retains the phase and the error on that condition. FP32 evaluation for that model is still pending. Calibration and RTN use the same checked FP32 graph, including when RTN reads cached statistics. A run that can reuse every NPU result or saved QDQ skips the folding scan. FP32-only runs and independent placement also skip it.
+
 When the run finishes, the console shows each condition's metric, accuracy, recovery, sample count and `partial` or `full` scope. `run --json` prints `output`, `device`, `rows` and `mean_recovery` as JSON and sends progress messages to stderr. Evaluation configs also include `execution` with the state and completed, pending and failed counts. The console format does not change which report files are written. Use `--format` and `--table-profile` to select files, with the same options as [report commands](reporting.md#output-files). TSV and Markdown are optional.
 
 With an evaluation config, exit code 0 means all requested conditions completed or were reused, including evaluations with a sample limit. Failed or pending conditions give exit code 1 after results are saved and the summary is printed. An evaluation config also stops when its run state or reports cannot be saved, with the same exit codes as a generation config. Generation configs stop at the first error. Handled execution errors exit with code 2 without a final console or JSON summary. Invalid arguments and other handled command errors also exit with code 2.
@@ -90,14 +79,14 @@ Use `--raw-samples N` or `--raw-sample-ids IDS` to save selected network inputs,
 
 ## Reuse and caching
 
-Reuse checks the code, graphs, inputs and order, expected and listed evaluation counts, runtime settings, evaluation profiles, and quantization and training settings. Generation configs preserve earlier evaluations when evaluation options change. Evaluation configs require a new output directory or `--force` for changed settings. Forced evaluations preserve earlier condition records in `.state/`. Identical settings can reuse verified results without inference. With `--save-models`, a new evaluation can reuse the saved QDQ model without calibration or training when generation inputs and settings still match. Changes that affect model generation or dataset declarations require a new `--output` or `--force`.
+Reuse checks the code, graphs, inputs and order, expected and listed evaluation counts, runtime settings, evaluation profiles, and quantization and training settings. Generation configs preserve earlier evaluations when evaluation options change. Evaluation configs require a new output directory or `--force` for changed settings. A forced evaluation config keeps the earlier condition records in `.state/`, while a forced generation config replaces the records of the conditions it recomputes. Identical settings can reuse verified results without inference. With `--save-models`, a new evaluation can reuse the saved QDQ model without calibration or training when generation inputs and settings still match. Changes that affect model generation or dataset declarations require a new `--output` or `--force`.
 
 | Layer | Location | Lookup and verification | `--force` | `--recalibrate` | Disable with |
 |---|---|---|---|---|---|
 | Configuration guard | `<run>/.state/settings.json` | Generation settings | Bypassed and overwritten | No effect | — |
 | Completed results | `<run>/.state/<model>/<cond>/complete.json` | Condition identity and file hashes | Ignored and recomputed | INT8 recomputed with a new generation | — |
 | Input disk cache | `<cache>/inputs/<model>/<identity>/` | Calibration data identity, preprocessing settings and source files, recipe input specification, input mapping, network input definitions, and NumPy, Pillow and OpenCV versions. With a CPU `preprocess.onnx`, also its graph, ORT execution environment and the source hashes of the ORT runtime modules | Kept | Kept | `--no-input-cache` |
-| Statistics cache | `<cache>/calibration/<model>/<key>/` | Model, input digest, bins, ORT environment, and source hashes of the statistics code and ORT runtime modules | Kept | Collected again under `requests/<generation>/` | — |
+| Statistics cache | `<cache>/calibration/<model>/<key>/` | Model, input digest, bins, ORT environment, source hashes of the statistics code and ORT runtime modules, and the quantizer plan for `groups` | Kept | Collected again under `requests/<generation>/` | — |
 | AdaRound checkpoints | `<run>/.state/.generated/<model>/<generation identity>/adaround/` (with a request subdirectory after `--recalibrate`) | Generation identity | Kept and resumed | New generation | — |
 | AdaRound activation cache | RAM and GPU memory | — | — | — | `--no-cache` |
 

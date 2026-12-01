@@ -38,6 +38,9 @@ schemes:
     percentile: per_model
     activation_scale: pot_ceil
     weight_scale: pot_ceil
+    placement: npu
+    fuse_activations: false
+    quantizer_sharing: groups
   float:
     scope: all
     activation_symmetric: false
@@ -46,6 +49,9 @@ schemes:
     percentile: per_model
     activation_scale: float
     weight_scale: float
+    placement: npu
+    fuse_activations: false
+    quantizer_sharing: groups
   sym_pot:
     scope: all
     activation_symmetric: true
@@ -54,6 +60,9 @@ schemes:
     percentile: per_model
     activation_scale: pot_ceil
     weight_scale: pot_ceil
+    placement: npu
+    fuse_activations: false
+    quantizer_sharing: groups
 conditions:
   fp32: {}
   pot_rtn:
@@ -75,7 +84,7 @@ percentiles:
   resnet18:
     float_adaround: 99.999
     float_rtn: 99.999
-    pot_adaround: 99.99
+    pot_adaround: 99.999
     pot_rtn: 99.999
     sym_pot_adaround: 99.99
     sym_pot_rtn: 99.99
@@ -101,21 +110,21 @@ percentiles:
     sym_pot_adaround: 99.9
     sym_pot_rtn: 99.9
   efficientnet_b0:
-    float_adaround: 99.9
+    float_adaround: 99.99
     float_rtn: 99.99
     pot_adaround: 99.9
     pot_rtn: 99.9
     sym_pot_adaround: 99.9
     sym_pot_rtn: 99.9
   inception_v3:
-    float_adaround: 99.999
+    float_adaround: 99.99
     float_rtn: 99.99
     pot_adaround: 99.99
     pot_rtn: 99.99
     sym_pot_adaround: 99.99
     sym_pot_rtn: 99.99
   yolov5s:
-    float_adaround: 99.999
+    float_adaround: 99.99
     float_rtn: 99.99
     pot_adaround: 99.99
     pot_rtn: 99.99
@@ -131,7 +140,7 @@ percentiles:
   deeplabv3_mnv2_voc:
     float_adaround: 99.9
     float_rtn: 99.9
-    pot_adaround: 99.99
+    pot_adaround: 99.9
     pot_rtn: 99.9
     sym_pot_adaround: 99.99
     sym_pot_rtn: 99.99

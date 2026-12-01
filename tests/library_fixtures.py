@@ -49,12 +49,14 @@ def evaluator():
 def quantization_matrix():
     from opennpu_quant import CalibrationConfig, QuantizationConfig
 
+    # The golden hashes record the 1.0.2 placement; NPU placement has its own tests.
     return tuple(
         QuantizationConfig(
             scope=scope,
             activation_symmetric=symmetric,
             weight_granularity=granularity,
             calibration=calibration,
+            placement="independent",
         )
         for scope in ("basic", "all")
         for symmetric in (True, False)

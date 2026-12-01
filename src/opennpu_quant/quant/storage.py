@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 import shutil
@@ -13,11 +14,12 @@ STATISTICS_CODE = (
     "quant/calibration.py",
     "quant/histograms.py",
     "quant/engine.py",
+    "quant/groups.py",
     *ORT_CODE,
 )
 
 
-def statistics_key(model_identity, samples_identity, bins, ort):
+def statistics_key(model_identity, samples_identity, bins, ort, *, quantizer_plan=None):
     """Cache key: model, ordered inputs, bins, ORT profile and the statistics code."""
     return object_hash(
         [
@@ -26,6 +28,7 @@ def statistics_key(model_identity, samples_identity, bins, ort):
             bins,
             environment(ort),
             source_hashes(*STATISTICS_CODE),
+            quantizer_plan,
         ]
     )
 
@@ -74,6 +77,16 @@ def save_statistics(stats, directory):
 
 
 def read_statistics(directory, model, *, config, ort, samples_identity=None):
+    with _open_statistics(directory) as stats:
+        validate_statistics(
+            model, stats, config=config, ort=ort, samples_identity=samples_identity
+        )
+        return stats
+
+
+@contextmanager
+def _open_statistics(directory):
+    """Hold the shared generation lock through payload and consumer validation."""
     directory = Path(directory)
     with cache_lock(directory / ".lock", shared=True):
         proof = read_json(directory / "complete.json")
@@ -90,8 +103,4 @@ def read_statistics(directory, model, *, config, ort, samples_identity=None):
             sha256(generation / n) != digest for n, digest in proof["files"].items()
         ):
             raise ValueError("Statistics payload was modified")
-        stats = load_statistics(generation)
-        validate_statistics(
-            model, stats, config=config, ort=ort, samples_identity=samples_identity
-        )
-        return stats
+        yield load_statistics(generation)

@@ -1,6 +1,6 @@
 # Configuration reference
 
-Use an experiment config to create and evaluate models, or a [fixed-model config](#evaluate-fixed-models) to evaluate supplied ONNX files. Both use `run -c`.
+Use a generation config, an experiment YAML or JSON file, to create and evaluate models, or an [evaluation config](#evaluate-fixed-models) to evaluate supplied ONNX files. Both use `run -c` ([Terms](README.md#terms)).
 
 <a id="use-a-preset-or-an-experiment-file"></a>
 
@@ -13,7 +13,15 @@ The repository includes complete experiment YAML files:
 | `core10` | [core10.yaml](../src/opennpu_quant/resources/experiments/core10.yaml) | 10 | 7: FP32 and RTN/AdaRound for `pot`, `float` and `sym_pot` |
 | `cnn30` | [cnn30.yaml](../src/opennpu_quant/resources/experiments/cnn30.yaml) | 30 | 7: the same conditions as core10 |
 
-`run` defaults to `core10`. Choose `-c cnn30` to use the 30-model preset. Both presets use `runtime.device: cuda:0` and `evaluation.limit: null` for full evaluation. You can inspect a preset without starting an experiment:
+Each INT8 condition combines a scheme with RTN (`_rtn`) or AdaRound (`_adaround`). Reports and the model reference also use the labels in the last column:
+
+| Scheme | Activations | Weights | Scales | Label |
+|---|---|---|---|---|
+| `pot` | Asymmetric, per-tensor | Per-channel | `pot_ceil` | Asym/PC PoT |
+| `float` | Asymmetric, per-tensor | Per-channel | `float` | Asym/PC float |
+| `sym_pot` | Symmetric, per-tensor | Per-tensor | `pot_ceil` | Sym/PT PoT |
+
+`float` means INT8 with unconstrained scales, not FP32. `run` defaults to `core10`. Choose `-c cnn30` to use the 30-model preset. Both presets use `runtime.device: cuda:0` and `evaluation.limit: null` for full evaluation. They set an explicit percentile for every model and condition, listed in [Per-model settings](model-reference.md#per-model-settings). You can inspect a preset without starting an experiment:
 
 ```bash
 opennpu-quant run -c cnn30 --dry-run
@@ -60,7 +68,7 @@ The sections below describe generation experiments. One file can select several 
 | Conditions to apply | `conditions` | `--conditions fp32,pot_rtn`, using names defined in the experiment |
 | Execution device | `runtime.device` | `--device cuda:0` or `--device cpu` |
 | Calibration input count | `calibration.samples.<dataset>` | `--calibration-samples 8` sets the count for every dataset |
-| Evaluation sample count | `evaluation.limit` | `--limit 3` for an image-based check. Full evaluation uses `null` in YAML |
+| Evaluation sample count | `evaluation.limit` | `--limit 3` for an image-based check. Full evaluation uses `--limit full`, or `null` in YAML |
 | Save generated INT8 ONNX files | `output.save_qdq_models` | `--save-models` |
 
 Calibration inputs determine quantization ranges. Evaluation inputs measure accuracy. Set these counts separately. LFW evaluates face pairs and requires all 6,000 pairs, so a three-image limit is not applicable to that model. A small evaluation checks execution. Use the full evaluation set to measure accuracy.
@@ -76,7 +84,7 @@ opennpu-quant run -c cnn30 --models resnet18,resnet50 \
   --conditions fp32,pot_rtn --output workspace/two-model-runs --dry-run
 ```
 
-For generation configs, `--dry-run` validates and prints the effective configuration, paths and percentile of each selected condition for each model. It checks the LFW limit but does not check model files or datasets. With fixed models, it checks preparation and prints the selected condition IDs without running inference.
+For generation configs, `--dry-run` validates and prints the effective configuration, paths and percentile of each selected condition for each model. It checks the LFW limit but does not check model files or datasets. With evaluation configs, it checks preparation and prints the preparation state of each selected condition without running inference.
 
 Execution visits each selected model in order and then each selected condition. Results are written to `<output>/<experiment name>/results.csv`. Condition evidence is kept in `.state/`. For generation configs, `--conditions` prepends the defined FP32 baseline if omitted and preserves its position if explicitly selected. Evaluation configs do not add FP32 automatically.
 
@@ -110,7 +118,7 @@ A local `recipe.yaml` supplies the model bundle's input and graph settings. Pack
 | Option | Configuration key |
 |---|---|
 | `--device` | `runtime.device` |
-| `--limit` | `evaluation.limit` |
+| `--limit` | `evaluation.limit` (`full` sets `null`) |
 | `--calibration-samples` | `calibration.samples.*` (all datasets) |
 | `--adaround-steps` | `adaround.steps` |
 | `--save-models` | `output.save_qdq_models` |
@@ -143,18 +151,17 @@ Precedence applies to each key separately. For example, `models:` in the local Y
 
 ### Preprocessing and calibration
 
-`input`, `network_input_map`, `graphs` and `preprocess.*` belong to the model recipe or bundle. The `calibration.*` keys belong to the experiment file.
+The keys below belong to the experiment file. The model recipe holds the input, preprocessing and graph settings, and its own `calibration.network` and `calibration.preprocess` for source inputs ([Recipe keys](model-reference.md#recipe-keys)).
 
 | Key | Default and allowed values | Effect of a change |
 | --- | --- | --- |
-| `input`, `network_input_map`, `graphs` | Model-specific shape, layout and names. Network feeds are float32 | Export boundaries and input shapes are revalidated, and the input, statistics and evaluation identities change |
-| `preprocess.kind`, resize, crop, size, mean, std | See the [model reference](model-reference.md). Each kind supports its own keys | Inputs, statistics and evaluations are revalidated. Editing a declared shape does not change the ONNX file |
 | `calibration.samples.<dataset>` | ImageNet 1,000 and others 128 in both presets. Positive integer | The input prefix and statistics identity change, including the order |
-| `calibration.expected_samples_identity.<model>` | Optional SHA256 | Collection fails early if the input order or bytes differ from the original |
+| `calibration.expected_samples_identity.<model>` | Optional lowercase SHA256. Every key must be a selected model, also after `--models` | Collection fails early if the input order or bytes differ from this identity |
+| `calibration.source_inputs` | Default empty. `[yolov7_face]` in the `cnn30` preset. A list of distinct model names. A selected model in the list needs a recipe `calibration` network. Unselected names are ignored, and unknown names are rejected | A listed model calibrates its traced network on the recipe's source preprocessing, so the fixed input's padding stays out of the ranges and AdaRound. The folded network receives the resulting encodings and codes, and the model collects new statistics. The list is part of the generation identity of every selected model, so changing it for an existing run needs a new `--output` or `--force` |
 | `calibration.histogram_bins` | Default 2048. Integer of at least 2 and at least `quantized_bins` | New histograms are collected |
-| `calibration.device` | Default `run`. Allowed: `run`, `cpu`, `cuda:N` | The statistics runtime identity changes. CPU and GPU statistics can differ |
-| `calibration.input_cache.enabled` | `true` in presets and `false` if omitted | Changes caching only, not the numerical policy |
-| `calibration.input_cache.max_bytes` | Default 2 GiB. Positive integer number of bytes | Storage budget. Fixed and per-sample variable shapes are both kept |
+| `calibration.device` | Required. Presets use `run`. Allowed: `run`, `cpu`, `cuda:N` | The statistics runtime identity changes. CPU and GPU statistics can differ |
+| `calibration.input_cache.enabled` | `true` in presets and `false` if omitted | Numerical results stay the same. The value is part of the generation identity, so changing it for an existing run needs a new `--output` or `--force` |
+| `calibration.input_cache.max_bytes` | Default 2 GiB. Positive integer number of bytes | Storage budget for fixed and per-sample variable shapes. Collection stops with an error when the inputs need more than this budget or more than the free disk space. Part of the generation identity, like `enabled` |
 
 The manifest written by `data prepare` defines the files, annotations, calibration lists and split order ([Prepare datasets](models-and-data.md#prepare-datasets)).
 
@@ -166,26 +173,29 @@ These keys belong to the experiment file. Some keys abbreviate a repeated prefix
 | --- | --- | --- |
 | `conditions.<name>.scheme`, `.adaround` | Scheme name and boolean. `fp32: {}` is the FP32 baseline | Creates a separate QDQ, training and evaluation condition |
 | `schemes.<family>.scope` | Default `all`. Allowed: `basic`, `all` | Feature boundaries change, so the statistics plan and audit are revalidated |
-| `.activation_symmetric` | Default `false`. Boolean | Statistics can be reused, but QDQ is rebuilt and reevaluated |
-| `.weight_granularity` | Default `per_channel`. Allowed: `per_channel`, `per_tensor` | QDQ, biases and AdaRound are revalidated |
-| `.method`, `.percentile` | Default `percentile` with 99.99. Use `null` for `minmax` and `entropy`. Presets use `per_model` with explicit condition values. `recorded` is a compatibility value that reads the explicit cnn30 preset for that model and condition | New ranges use the same statistics. Changed ranges invalidate model generation and training reuse |
+| `.activation_symmetric` | Default `false`. Boolean | With `legacy` sharing, statistics can be reused and QDQ is rebuilt and reevaluated. With `groups`, statistics are collected again |
+| `.weight_granularity` | Default `per_channel`. Allowed: `per_channel`, `per_tensor`. Per-tensor weights, as in `sym_pot`, lost most accuracy in RTN on MobileNetV1, EfficientNet-B0 and DeepLabV3-MobileNetV2, so compare them with per-channel before use | QDQ, biases and AdaRound are revalidated |
+| `.method`, `.percentile` | Default `percentile` with 99.99. Use `null` for `minmax` and `entropy`. `entropy` lost much accuracy on SSD-MobileNetV2, U-Net-ResNet50 and some classifiers, and `minmax` lowered recovery on most detectors to about 87–92% in short runs. Presets use `per_model` with explicit condition values, and each AdaRound condition uses the percentile of its RTN condition. `recorded` is a compatibility value that reads the cnn30 preset percentile of the same model for an identical scheme and rounding. It ignores the condition name. The presets use `groups`, so a `legacy` scheme needs explicit percentiles | New ranges use the same statistics. Changed ranges invalidate model generation and training reuse |
 | `percentiles.<model>.<family or condition>` | Required for `per_model`, optional overrides for `recorded`. Range (0, 100]. A condition key such as `pot_rtn` can differ from `pot_adaround`. A family key such as `pot` takes precedence over both | Sets the percentile used by each condition |
-| `.activation_scale`, `.weight_scale` | Default `float`. Allowed: `float`, `pot_nearest`, `pot_ceil`, and `pot_mse` for weights | QDQ is rebuilt and reevaluated. The original PoT conditions use `pot_ceil` |
+| `.activation_scale`, `.weight_scale` | Default `float`. Allowed: `float`, `pot_nearest`, `pot_ceil`, and `pot_mse` for weights. `pot_nearest` can round a scale down and clip values. It lost most accuracy on several detectors such as YOLOv5n and YOLOv8n, while `pot_ceil` keeps the range | QDQ is rebuilt and reevaluated. With `groups`, an activation scale change also collects statistics again. The preset PoT conditions use `pot_ceil` |
+| `.placement` | New Python policies default to `npu`. Stored policies and experiment YAML without this key retain `independent`. Allowed: `npu`, `independent`. The presets use `npu`, and `independent` reproduces the 1.0.2 placement ([Q/DQ placement](quantization.md#qdq-placement)) | Statistics can be reused, but QDQ is rebuilt and reevaluated. Percentiles are looked up the same way for both values |
+| `.fuse_activations` | Default `false`, which keeps Q/DQ between producers and Relu/Clip/LeakyRelu in `all` scope. A SiLU stays whole either way, with Q/DQ on its input and output only ([Q/DQ placement](quantization.md#qdq-placement)). `true` selects fused boundaries and requires `placement: npu`. Stored `npu` schemes and experiment YAML missing this field read it as `true`, and experiment validation warns about the omission. The presets specify `false` | QDQ is rebuilt and reevaluated. Statistical calibration targets and percentile lookup stay the same. The two values have distinct run identities |
+| `.quantizer_sharing` | Default `legacy`. The presets use `groups`, the setting of the v1.1.0-static archives. Allowed: `legacy`, `groups`. `groups` requires `placement: npu` and `fuse_activations: false` ([Quantizer sharing](quantizer-rules.md)) | `groups` plans shared quantizers before calibration, so statistics are collected again. `recorded` percentiles match only `groups` schemes, as the presets use them |
 | `.quantized_bins` | Default 128. Integer from 2 to `histogram_bins` | Ranges and QDQ are revalidated |
-| `adaround.steps` | Default 10,000. Positive integer | The training and checkpoint identity changes |
+| `adaround.steps` | Default 10,000. Positive integer | The training and checkpoint identity changes. Fewer steps also use fewer samples per layer ([AdaRound](quantization.md#8-adaround-quantadaroundpy)) |
 | `adaround.learning_rate`, `.warmup_fraction`, `.regularization` | 0.001, 0.2 and 0.01. Ranges: >0, [0, 1) and ≥0 | The training trajectory changes |
 | `adaround.beta_start`, `.beta_end`, `.seed` | 20, 2 and 20260928. Start ≥ end > 0, integer seed ≥ 0 | Settings for reproducible training |
 | `adaround.batch_size`, `.window_samples`, `.window_steps` | 8, 32 and 100. Positive integers | Sample grouping, order and checkpoint identity change |
-| `adaround.window_bytes` | 512 MiB, or 4 GiB for some original settings. Positive integer number of bytes | The window composition can change. This is separate from the activation cache budget |
+| `adaround.window_bytes` | 512 MiB by default and in the presets. Positive integer number of bytes | The window composition can change. This is separate from the activation cache budget |
 | `adaround.device` | Default `auto`. Allowed: `auto`, `cpu`, `cuda` | The Torch device and numerical path change |
-| `adaround.validation`, `.atol`, `.rtol` | `strict`, 1e-5 and 1e-4. Allowed: `strict` or `functional`, and non-negative tolerances | Functional mode records finite numerical differences. Shape and dtype errors still fail |
+| `adaround.validation`, `.atol`, `.rtol` | `strict`, 1e-5 and 1e-4. Allowed: `strict` or `functional`, and non-negative tolerances | The largest Torch/ORT difference of a layer must be within `atol + rtol × max\|ORT output\|`. Functional mode records larger finite differences instead of stopping. Shape and dtype errors still fail |
 | `activation_cache.*` | `enabled` true, host 4 GiB, device 512 MiB and reserve 2 GiB. Integer bytes ≥ 0 | Part of the completion and training identity. Disable with `--no-cache` |
 
-`--host-cache-gib` and `--gpu-cache-mib` set `activation_cache.host_bytes` and `device_bytes`. `--gpu-window-mib` is an alias of `--gpu-cache-mib`, and neither changes `adaround.window_bytes`. These cache settings apply only to AdaRound. The Python API supports more detailed `QuantizationConfig` policies, and not every API field is an experiment key ([Quantization logic](quantization.md)).
+`--host-cache-gib` and `--gpu-cache-mib` set `activation_cache.host_bytes` and `device_bytes`. Neither changes `adaround.window_bytes`. The old name `--gpu-window-mib` still sets `device_bytes` with a deprecation warning. These cache settings apply only to AdaRound. The Python API supports more detailed `QuantizationConfig` policies, and not every API field is an experiment key ([Quantization logic](quantization.md)).
 
 ### Postprocessing, evaluation and reporting
 
-`decode.*` belongs to the model recipe. Other configuration keys below belong to the experiment. `--table-profile` is a command-line report option of `run`, `report` and `results`.
+`decode.*` belongs to the model recipe ([Recipe keys](model-reference.md#recipe-keys)). Other configuration keys below belong to the experiment. `--table-profile` is a command-line report option of `run`, `report` and `results`.
 
 Generation runs use model-recipe profiles. Evaluation configs use their catalog profiles. Set `evaluation.profiles.<model>` to override either ([Evaluation profiles](evaluation-profiles.md)).
 
@@ -194,7 +204,7 @@ Generation runs use model-recipe profiles. Evaluation configs use their catalog 
 | `decode.*` | Model-specific confidence, IoU, maximum detections and output mapping | Identical network outputs can give different predictions and metrics. Reevaluate FP32 and INT8 |
 | `evaluation.profiles.<model>` | Default of the packaged model. See [Evaluation profiles](evaluation-profiles.md) | The profile identity changes. Unsupported combinations and unknown model names are rejected before any model runs |
 | `evaluation.limit` | `null` (full) in both presets. Positive integer or `null`. LFW requires all 6,000 pairs | The evaluation input identity and FP32 pairing change |
-| `runtime.device`, `runtime.cuda.gpu_mem_limit` | Presets use `cuda:0`. Select the CPU explicitly. GPU memory limit: 6 GiB by default, 6 or 8 GiB in recorded settings | The numerical runtime is checked for reuse. The ORT memory limit is excluded |
+| `runtime.device`, `runtime.cuda.gpu_mem_limit` | Presets use `cuda:0`. Select the CPU explicitly. GPU memory limit: 6 GiB by default and in the presets | The numerical runtime is checked for reuse. The ORT memory limit is excluded |
 | `runtime.intra_op_threads`, `.inter_op_threads` | Generation configs: 1 and 1. Non-negative integers, where 0 lets ORT choose. Evaluation configs use one thread | The numerical runtime is checked for reuse |
 | `output.save_qdq_models`, `.save_predictions` | `true` and `false` respectively in generation presets. Boolean | Part of the completed-result identity |
 | `report.primary_metric.<task>` | Recipe or preset metric | Selects among saved metrics. Only ratio units are allowed, and no inference runs |
@@ -247,8 +257,10 @@ opennpu-quant run -c adaround-smoke.json --conditions fp32,pot_adaround \
   --output workspace/adaround-example-runs --dry-run
 ```
 
-Without `--dry-run`, the command calibrates, trains two AdaRound steps per target layer and evaluates FP32 and INT8 in the same run, so the report has a recovery denominator. The preset already saves the generated model, so `--save-models` is not needed. These settings check that training works. They are not the original training settings.
+Without `--dry-run`, the command calibrates, trains two AdaRound steps per target layer and evaluates FP32 and INT8 in the same run, so the report has a recovery denominator. The preset already saves the generated model, so `--save-models` is not needed. These settings check that training works. They are not the preset training settings.
 
-## Use the original per-model settings
+## Shared quantizer calibration
 
-The generation presets contain explicit per-condition percentiles. Release evaluation configs select existing ONNX candidates and their evaluation profiles. Neither reads the historical selection during ordinary execution.
+The presets use NPU placement with explicit activation boundaries. Placement also controls the Conv-folding check. Under `legacy` sharing it passes encodings through movement operators and eligible Concat inputs, and under `groups` the quantizer groups share them. Run settings record the effective placement, and a catalog policy without `placement` reads as `independent`. [Placement and activation boundaries](quantizer-rules.md#placement-and-activation-boundaries)
+
+The `core10` and `cnn30` presets set `quantizer_sharing: groups` in every scheme family. In your own experiment file, set `schemes.<family>.quantizer_sharing: groups` with `placement: npu` and `fuse_activations: false`, or `legacy` for independent tensor statistics. Statistics are collected again when a scheme changes to `groups`. When using Python, pass the same `QuantizationConfig` to `calibrate` and `quantize`. [Quantizer sharing](quantizer-rules.md)

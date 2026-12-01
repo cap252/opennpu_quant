@@ -2,7 +2,7 @@
 
 This document maps the 30 supported models to their upstream sources, license
 texts and conversion steps. The Python package's Apache-2.0 license does not
-replace the terms of the model weights distributed in separate Release archives.
+replace the terms of the model weights distributed in separate release archives.
 Recording an attribution does not by itself establish redistribution permission.
 
 Model links below open the recipes, which contain the checkpoint URL and SHA256.
@@ -16,21 +16,28 @@ available evidence and does not replace the upstream license terms.
 
 ## Models and conversions
 
-All models are exported to FP32 ONNX. The export column lists additional
+All models are exported to FP32 ONNX. Export folds BatchNormalization and
+constant channel scales and offsets into the adjacent convolution. Compared
+with the 1.0.2 graphs, this removes one BatchNormalization each from
+SSD-MobileNetV2 and DeepLabV3-MobileNetV2, and the three learned offsets and
+scales of the YOLOv7-face heads. Default network simplification then changes
+eight networks, as listed in the [release notes](CHANGELOG.md). The export
+column lists additional
 model-specific processing. RTN variants add INT8 QuantizeLinear/DequantizeLinear
 nodes and quantized parameters. AdaRound variants optimize weight rounding using
-calibration inputs before applying those quantized parameters. The Release
+calibration inputs before applying those quantized parameters. The release
 catalog identifies the candidate, quantization settings and resulting graph
 hashes. Recipes describe the export configuration, not a complete build log for
-every historical asset.
+every historical asset. See [Fixed-input side edition](#fixed-input-side-edition)
+for the graphs included in the v1.1.0-static archives.
 
 | Model and recipe | Source license | Weight-license evidence | Export treatment |
 |---|---|---|---|
 | [DeepLabV3-MobileNetV2](src/opennpu_quant/resources/models/deeplabv3_mnv2_voc.yaml) | [TensorFlow DeepLab][tensorflow/deeplab] · Apache-2.0 at the model publication revision | Checkpoint-specific terms not established | TensorFlow graph extraction, logits restoration in a host graph |
-| [DeepLabV3-ResNet50](src/opennpu_quant/resources/models/deeplabv3_r50_voc.yaml) | [MMSegmentation][open-mmlab/mmsegmentation] · Apache-2.0 | Checkpoint-specific terms not established | MMSeg backbone and decode head, variable spatial input |
+| [DeepLabV3-ResNet50](src/opennpu_quant/resources/models/deeplabv3_r50_voc.yaml) | [MMSegmentation][open-mmlab/mmsegmentation] · Apache-2.0 | Checkpoint-specific terms not established | MMSeg backbone and decode head, fixed 512×512 input |
 | [EfficientNet-B0](src/opennpu_quant/resources/models/efficientnet_b0.yaml) | [torchvision][pytorch/vision] · BSD-3-Clause | Checkpoint-specific terms not established | FP32 network export |
 | [EfficientNet-Lite4](src/opennpu_quant/resources/models/efficientnet_lite4.yaml) | [timm][huggingface/pytorch-image-models] · Apache-2.0 | Apache-2.0 in the pinned model card | timm export with fixed-size SAME padding |
-| [FCN-ResNet50](src/opennpu_quant/resources/models/fcn_r50_voc.yaml) | [MMSegmentation][open-mmlab/mmsegmentation] · Apache-2.0 | Checkpoint-specific terms not established | MMSeg backbone and decode head, variable spatial input |
+| [FCN-ResNet50](src/opennpu_quant/resources/models/fcn_r50_voc.yaml) | [MMSegmentation][open-mmlab/mmsegmentation] · Apache-2.0 | Checkpoint-specific terms not established | MMSeg backbone and decode head, fixed 512×512 input |
 | [Inception-V3](src/opennpu_quant/resources/models/inception_v3.yaml) | [torchvision][pytorch/vision] · BSD-3-Clause | Checkpoint-specific terms not established | Input transform in a host graph |
 | [MobileFaceNet ReLU (foamliu)](src/opennpu_quant/resources/models/mobilefacenet_relu_foamliu.yaml) | [MobileFaceNet][foamliu/MobileFaceNet] · Apache-2.0 | Checkpoint included in the Apache-2.0 source tree. No separate weight notice | Original ReLU network, no PReLU-to-ReLU replacement |
 | [MobileNetV1](src/opennpu_quant/resources/models/mobilenet_v1.yaml) | [timm][huggingface/pytorch-image-models] · Apache-2.0 | Apache-2.0 in the pinned model card | timm export with fixed-size SAME padding |
@@ -51,11 +58,11 @@ every historical asset.
 | [YOLOv4-Tiny](src/opennpu_quant/resources/models/yolov4_tiny.yaml) | [pytorch-YOLOv4][Tianxiaomo/pytorch-YOLOv4] · Apache-2.0 | AlexeyAB/Darknet weights. Converter license does not establish weight terms | Darknet weights loaded in a PyTorch implementation, separate postprocess graph |
 | [YOLOv5n](src/opennpu_quant/resources/models/yolov5n.yaml) | [YOLOv5][ultralytics/yolov5] · GPL-3.0 | Historical GPL source. Checkpoint scope still needs confirmation | Network and postprocess graphs |
 | [YOLOv5s](src/opennpu_quant/resources/models/yolov5s.yaml) | [YOLOv5][ultralytics/yolov5] · GPL-3.0 | Historical GPL source. Checkpoint scope still needs confirmation | Network and postprocess graphs |
-| [YOLOv5s-seg](src/opennpu_quant/resources/models/yolov5s_seg.yaml) | [YOLOv5][ultralytics/yolov5] · GPL-3.0 | Historical GPL source. Checkpoint scope still needs confirmation | Detection and prototype outputs, separate detection postprocess graph |
-| [YOLOv7-face](src/opennpu_quant/resources/models/yolov7_face.yaml) | [YOLOv7-face][lucasjinreal/yolov7-face] · Darknet notice only | Mixed upstream provenance. Weight terms not established | Variable spatial input, constant/broadcast rewrites, separate postprocess graph |
+| [YOLOv5s-seg](src/opennpu_quant/resources/models/yolov5s_seg.yaml) | [YOLOv5][ultralytics/yolov5] · GPL-3.0 | Historical GPL source. Checkpoint scope still needs confirmation | Fixed 640×640 input, detection and prototype outputs, separate detection postprocess graph |
+| [YOLOv7-face](src/opennpu_quant/resources/models/yolov7_face.yaml) | [YOLOv7-face][lucasjinreal/yolov7-face] · Darknet notice only | Mixed upstream provenance. Weight terms not established | Fixed 640×640 input, constant/broadcast rewrites, separate postprocess graph |
 | [YOLOv7-tiny](src/opennpu_quant/resources/models/yolov7_tiny.yaml) | [YOLOv7][WongKinYiu/yolov7] · GPL-3.0 notice in a subsequent revision with identical executable code, as detailed below | Checkpoint applicability and source-distribution obligations need confirmation | Network and postprocess graphs |
 | [YOLOv8n](src/opennpu_quant/resources/models/yolov8n.yaml) | [Ultralytics][ultralytics/ultralytics] · AGPL-3.0 | Provider offers AGPL-3.0 and separate Enterprise terms. No Enterprise grant recorded | Network and postprocess graphs |
-| [YOLOX](src/opennpu_quant/resources/models/yolox.yaml) | [YOLOX][Megvii-BaseDetection/YOLOX] · Apache-2.0 | Checkpoint-specific terms not established | Decoded network outputs, separate postprocess graph |
+| [YOLOX](src/opennpu_quant/resources/models/yolox.yaml) | [YOLOX][Megvii-BaseDetection/YOLOX] · Apache-2.0 | Checkpoint-specific terms not established | Fixed 640×640 input, decoded network outputs, separate postprocess graph |
 
 ## Original notices
 
@@ -129,6 +136,19 @@ The remaining rows marked "Checkpoint-specific terms not established" need
 weight-specific confirmation. Model and dataset terms are separate. Datasets
 are not included in the model archives.
 
+## Fixed-input side edition
+
+`v1.1.0-static` fixes the network input dimensions of YOLOX, YOLOv7-face and
+YOLOv5s-seg to 640×640, and DeepLabV3-ResNet50 and FCN-ResNet50 to 512×512.
+Export folds the shape computations of these five networks at the fixed size,
+and their weights stay unchanged. The v1.1.0-static archives hold these folded
+FP32 networks and the INT8 graphs that this edition generates from them.
+YOLOv7-face, YOLOv5s-seg, DeepLabV3-ResNet50 and FCN-ResNet50 use the resize
+and padding policies in [the model reference](docs/model-reference.md#fixed-input-models).
+YOLOX keeps its preprocessing.
+Folding and quantization do not change the upstream notices or establish
+additional weight redistribution rights.
+
 ## Maintaining this record
 
 When adding or replacing a checkpoint, update its recipe and model row, retain
@@ -136,8 +156,8 @@ its upstream notice unchanged and record the source revision. Keep unresolved
 weight terms explicit. The model table and original texts are documentation,
 not an execution-time registry.
 
-The v1.0.2 model archives include this record and the original notices
-under `licenses/models/`.
+The v1.1.0-static model archives include the v1.1.0-static version of this
+record and the original notices under `licenses/models/`.
 
 [AlexeyAB/darknet]: https://github.com/AlexeyAB/darknet/tree/9d40b619756be9521bc2ccd81808f502daaa3e9a
 [biubug6/Pytorch_Retinaface]: https://github.com/biubug6/Pytorch_Retinaface/tree/b984b4b775b2c4dced95c1eadd195a5c7d32a60b

@@ -17,8 +17,10 @@ from opennpu_quant.report import report
 from tests.test_result_reliability import fixture
 
 
-def evaluation_fixture(root):
+def evaluation_fixture(root, *, sharing="legacy"):
     paths, config = fixture(root)
+    if sharing != "legacy":
+        config["schemes"]["pot"]["quantizer_sharing"] = sharing
     config["output"]["save_qdq_models"] = True
     config["evaluation"]["limit"] = None
     from opennpu_quant.runner import run
@@ -215,7 +217,7 @@ class PublicRunTests(unittest.TestCase):
                 {".lock", ".state", "models", "results.csv", "settings.json"},
             )
             with patch(
-                "opennpu_quant.runner.calibrate",
+                "opennpu_quant.runner._collect_statistics",
                 side_effect=AssertionError("must reuse"),
             ):
                 value = generate(config, paths)
@@ -237,7 +239,7 @@ class PublicRunTests(unittest.TestCase):
             root = Path(tmp)
             paths, cfg, cat = evaluation_fixture(root)
             with patch(
-                "opennpu_quant.runner.calibrate",
+                "opennpu_quant.runner._collect_statistics",
                 side_effect=AssertionError("no training"),
             ):
                 value = evaluate_config(cfg, cat, root, paths)
@@ -558,7 +560,7 @@ class PublicRunTests(unittest.TestCase):
             shutil.rmtree(output / "models")
             with (
                 patch(
-                    "opennpu_quant.runner.calibrate",
+                    "opennpu_quant.runner._collect_statistics",
                     side_effect=AssertionError("recalibrated"),
                 ),
                 patch(
@@ -705,10 +707,9 @@ class PublicRunTests(unittest.TestCase):
             script = """
 import sys,time
 from pathlib import Path
-from opennpu_quant import results
-from opennpu_quant.report import report
+from opennpu_quant import report as publishing
 ready,release=map(Path,sys.argv[2:])
-original=results._text
+original=publishing.atomic_text
 def pause(*args,**kwargs):
     ready.touch()
     deadline=time.monotonic()+20
@@ -716,8 +717,8 @@ def pause(*args,**kwargs):
         if time.monotonic()>deadline: raise RuntimeError('parent did not release publication')
         time.sleep(.01)
     return original(*args,**kwargs)
-results._text=pause
-report(sys.argv[1])
+publishing.atomic_text=pause
+publishing.report(sys.argv[1])
 """
             env = dict(
                 os.environ,

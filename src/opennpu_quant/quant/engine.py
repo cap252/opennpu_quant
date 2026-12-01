@@ -2,12 +2,15 @@
 
 layout() decides which tensors get Q/DQ: operator input roles below, minus the internal
 edges of recognized activation patterns (graph/activations.py), which are protected.
-quantize_model() then inserts activation Q/DQ, encodes weights (INT8) and biases (INT32),
-reassembles the graph and verifies the result. Shared internal tensors receive Q/DQ only
-on their external consumer paths. See docs/quantization.md.
+quantization_plan() wraps it, adding the quantizer groups when they are requested, and
+quantize_planned() then inserts activation Q/DQ, encodes weights (INT8) and biases
+(INT32), reassembles the graph and verifies the result. quant/api.py runs these steps for
+quantize(). Shared internal tensors receive Q/DQ only on their external consumer paths.
+See docs/quantization.md.
 """
 
 import copy
+import warnings
 from collections import Counter, defaultdict
 import numpy as np
 import onnx
@@ -19,7 +22,7 @@ from opennpu_quant.ort.numerics import (
     quantize_nparray,
 )
 from opennpu_quant.ort.numerics import adjust_weight_scale
-from opennpu_quant.graph.model import load_model
+from opennpu_quant.graph.model import constant_initializers, load_model
 from opennpu_quant.graph.activations import recognize
 from opennpu_quant._io import object_hash, sha256
 from .config import scale_policies
@@ -138,6 +141,34 @@ STRUCTURAL = {
     "Or",
     "Not",
 }
+# Optional legacy fusion policy. The default preserves these input Q/DQ boundaries;
+# explicit fuse_activations=True reproduces the old accumulator-fusion placement.
+FUSED_ACTIVATIONS = {"Relu", "Clip", "LeakyRelu"}
+FUSING_PRODUCERS = {"Conv", "Gemm", "MatMul", "Add", "Sub"}
+# These move or select INT8 values, or average them over a window; their outputs keep
+# the input encoding. GlobalAveragePool is not one of them: the mean of a whole
+# feature map has a much narrower range than the map, so it keeps its own range, as in
+# ONNX Runtime's QDQ quantizer (which ties AveragePool but not GlobalAveragePool).
+SAME_ENCODING = {
+    "MaxPool",
+    "GlobalMaxPool",
+    "AveragePool",
+    "Resize",
+    "Reshape",
+    "Transpose",
+    "Flatten",
+    "Squeeze",
+    "Unsqueeze",
+    "Slice",
+    "Split",
+    "Pad",
+    "Identity",
+    "Gather",
+    "GatherElements",
+    "Expand",
+    "DepthToSpace",
+    "SpaceToDepth",
+}
 # Constants stay constant through these operators (used to tell parameters from activations).
 CONSTANT_PRESERVING = (
     "Identity",
@@ -173,21 +204,75 @@ def infer_model(source):
         for node in model.graph.node
     ):
         raise ValueError("FP32 source required")
-    return onnx.shape_inference.infer_shapes(model, strict_mode=True, data_prop=True)
+    try:
+        # The shape-only pass can infer Add/MatMul successfully while retaining
+        # a sparse type that the eventual full ONNX check rejects on a dense input.
+        return onnx.shape_inference.infer_shapes(
+            model,
+            strict_mode=True,
+            data_prop=True,
+            check_type=bool(model.graph.sparse_initializer),
+        )
+    except onnx.shape_inference.InferenceError:
+        # ONNX 1.17 infers rank zero for a sparse initializer consumed by e.g.
+        # Concat. Constant(sparse_value) describes the same dense tensor without
+        # materializing its zeros. Preserve public defaults and sparse outputs.
+        graph = model.graph
+        public = {v.name for v in graph.input}
+        public.update(
+            v.name for v in graph.output if v.type.HasField("sparse_tensor_type")
+        )
+        literals = [t for t in graph.sparse_initializer if t.values.name not in public]
+        if not literals:
+            raise
+        names = {t.values.name for t in literals}
+        retained = [t for t in graph.sparse_initializer if t.values.name not in names]
+        constants = [
+            helper.make_node("Constant", [], [t.values.name], sparse_value=t)
+            for t in literals
+        ]
+        del graph.sparse_initializer[:]
+        graph.sparse_initializer.extend(retained)
+        for index, node in enumerate(constants):
+            graph.node.insert(index, node)
+        for value in graph.value_info:
+            if value.name in names and value.type.HasField("sparse_tensor_type"):
+                sparse = value.type.sparse_tensor_type
+                dense = helper.make_tensor_type_proto(sparse.elem_type, None)
+                dense.tensor_type.shape.CopyFrom(sparse.shape)
+                value.type.CopyFrom(dense)
+        return onnx.shape_inference.infer_shapes(
+            model, strict_mode=True, data_prop=True
+        )
 
 
-def layout(model, scope, protection=None):
+def layout(
+    model,
+    scope,
+    protection=None,
+    placement="independent",
+    fuse_activations=False,
+    *,
+    quantizer_sharing="legacy",
+):
     """Plan which tensors and which consumer edges receive Q/DQ for `scope` ('basic' or 'all').
 
-    Returns dict(tensors, edges, rows, protection, outputs):
+    Returns dict(tensors, edges, rows, protection, outputs, placement, absorbed, encodings):
       tensors     sorted names of the tensors to calibrate and quantize
       edges       {(node index, input index): tensor} consumer edges that read the DQ output
       rows        per-node coverage records (they end up in quantization.json)
       protection  result of graph.activations.recognize(); internal edges never get Q/DQ
       outputs     names of the graph outputs
+      placement   'independent' (every tensor its own range) or 'npu'
+      absorbed    NPU placement: activation input edges that read the producer output
+      encodings   NPU placement: {tensor: tensor whose range sets its encoding}
+    Calibration plans with the default 'independent' placement, which covers every
+    tensor either placement quantizes.
     """
     if scope not in ("basic", "all"):
         raise ValueError(scope)
+    if placement not in ("independent", "npu"):
+        raise ValueError("placement must be npu or independent")
     protection = protection or recognize(model)
     if not protection["passed"]:
         unresolved = {
@@ -250,19 +335,40 @@ def layout(model, scope, protection=None):
         for region in protection["regions"]
         for node_index, position, _ in region["internal_edges"]
     }
+
     # Every feature consumer of a selected tensor reads the DQ output, also consumers outside the
     # scope (in 'basic' a Relu after a Conv shares the Conv output boundary). Only the internal
     # edges of protected activation regions keep the raw tensor.
-    qdq_edges = {
-        (node_index, position): name
-        for node_index, node in enumerate(graph.node)
-        for position, name in enumerate(node.input)
-        if name in selected_tensors
-        and position in feature_positions[node_index]
-        and (node_index, position) not in protected_edges
-    }
+    def consumer_edges(tensors):
+        return {
+            (node_index, position): name
+            for node_index, node in enumerate(graph.node)
+            for position, name in enumerate(node.input)
+            if name in tensors
+            and position in feature_positions[node_index]
+            and (node_index, position) not in protected_edges
+        }
+
+    qdq_edges = consumer_edges(selected_tensors)
     graph_outputs = {value.name for value in graph.output}
+    absorbed = []
+    if placement == "npu" and fuse_activations:
+        absorbed = _absorbed_edges(graph, qdq_edges, graph_outputs, constant_tensors)
+        # The fused kernel writes the activation output, so that tensor is quantized in
+        # place of the producer output. 'all' selects it anyway; 'basic' would not when
+        # the activation feeds no Conv, Gemm or MatMul, and the kernel output would
+        # never be quantized.
+        for node_index, _ in absorbed:
+            selected_tensors.update(rows[node_index]["feature_outputs"])
+        qdq_edges = consumer_edges(selected_tensors)
+        for edge in absorbed:
+            del qdq_edges[edge]
     selected_tensors &= set(qdq_edges.values()) | graph_outputs
+    encodings = (
+        _shared_encodings(model, selected_tensors, qdq_edges, graph_outputs)
+        if placement == "npu" and quantizer_sharing == "legacy"
+        else {}
+    )
     for row in rows:
         row["quantized_feature_inputs"] = [
             position
@@ -280,12 +386,126 @@ def layout(model, scope, protection=None):
         rows=rows,
         protection=protection,
         outputs=graph_outputs,
+        placement=placement,
+        absorbed=absorbed,
+        encodings=encodings,
     )
+
+
+def _absorbed_edges(graph, qdq_edges, graph_outputs, constant_tensors):
+    """Activation input edges a fused kernel reads without an intermediate encoding.
+
+    The producer must be a Conv, Gemm, MatMul, Add or Sub whose output only this
+    Relu, Clip or LeakyRelu reads. Clip bounds must be constants.
+    """
+    producer = {output: node for node in graph.node for output in node.output}
+    uses = Counter(name for node in graph.node for name in node.input if name)
+    edges = []
+    for node_index, node in enumerate(graph.node):
+        if node.op_type not in FUSED_ACTIVATIONS or (node_index, 0) not in qdq_edges:
+            continue
+        source = node.input[0]
+        parent = producer.get(source)
+        if (
+            parent is not None
+            and parent.op_type in FUSING_PRODUCERS
+            and uses[source] == 1
+            and source not in graph_outputs
+            and all(not name or name in constant_tensors for name in node.input[1:])
+        ):
+            edges.append((node_index, 0))
+    return edges
+
+
+def _keeps_values(node, arrays):
+    """Whether the output holds only input values, so it can share the input encoding.
+
+    False for a cubic or crop-and-resize Resize, which can leave the input range, and for
+    a constant-mode Pad that adds a nonzero value. Other movement operators keep values.
+    """
+    if node.op_type == "Resize":
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        # Cubic kernels can overshoot; crop-and-resize can insert extrapolation.
+        return (
+            attrs.get("mode", b"nearest") != b"cubic"
+            and attrs.get("coordinate_transformation_mode", b"half_pixel")
+            != b"tf_crop_and_resize"
+        )
+    if node.op_type != "Pad":
+        return True
+    mode = next(
+        (helper.get_attribute_value(a) for a in node.attribute if a.name == "mode"),
+        b"constant",
+    )
+    if (mode.decode() if isinstance(mode, bytes) else mode) != "constant":
+        return True
+    if len(node.input) < 3 or not node.input[2]:
+        return True
+    value = arrays.get(node.input[2])
+    return value is not None and value.size == 1 and float(value.reshape(-1)[0]) == 0.0
+
+
+def _shared_encodings(model, tensors, qdq_edges, graph_outputs):
+    """NPU placement: {tensor: tensor whose own range sets its encoding}.
+
+    An operator in SAME_ENCODING gives its outputs its input's encoding. A Concat
+    whose inputs already share one encoding passes it on; otherwise it keeps its own
+    range, and each input that only the Concat reads (and that does not already
+    inherit an encoding) is written directly in the Concat encoding. Other Concat
+    inputs keep their encoding and are requantized at the Concat output.
+    """
+    graph = model.graph
+    arrays = {t.name: numpy_helper.to_array(t) for t in constant_initializers(model)}
+    uses = Counter(name for node in graph.node for name in node.input if name)
+    source = {}
+
+    def root(name):
+        while name in source:
+            name = source[name]
+        return name
+
+    for node_index, node in enumerate(graph.node):
+        outputs = [name for name in node.output if name in tensors]
+        if not outputs:
+            continue
+        if node.op_type in SAME_ENCODING:
+            if (node_index, 0) in qdq_edges and _keeps_values(node, arrays):
+                for name in outputs:
+                    source[name] = root(node.input[0])
+        elif node.op_type == "Concat":
+            inputs = [name for name in node.input if name]
+            if any(
+                (node_index, position) not in qdq_edges
+                for position, name in enumerate(node.input)
+                if name
+            ):
+                continue
+            roots = {root(name) for name in inputs}
+            if len(roots) == 1:
+                source[outputs[0]] = roots.pop()
+                continue
+            for name in inputs:
+                if (
+                    root(name) == name
+                    and uses[name] == 1
+                    and name not in graph_outputs
+                    and name != outputs[0]
+                ):
+                    source[name] = outputs[0]
+    return {name: root(name) for name in source}
 
 
 def _constant_tensor_names(model):
     """Initializers, Constant outputs and what stays constant downstream of them (one forward pass)."""
-    constant_tensors = {initializer.name for initializer in model.graph.initializer}
+    constant_tensors = {
+        initializer.name for initializer in constant_initializers(model)
+    }
+    public = {v.name for v in model.graph.input}
+    constant_tensors.update(
+        t.values.name
+        for t in model.graph.sparse_initializer
+        if t.values.name not in public
+    )
     for node in model.graph.node:
         if node.op_type == "Constant":
             constant_tensors.update(node.output)
@@ -306,6 +526,12 @@ def _add_calibration_outputs(model, tensor_names):
         value.name: value
         for value in list(graph.input) + list(graph.value_info) + list(graph.output)
     }
+    # A mixed Concat can observe a literal initializer without any ValueInfo.
+    for tensor in graph.initializer:
+        if tensor.name not in value_infos:
+            value_infos[tensor.name] = helper.make_tensor_value_info(
+                tensor.name, tensor.data_type, tensor.dims
+            )
     existing_outputs = {value.name for value in graph.output}
     for name in tensor_names:
         if name not in existing_outputs:
@@ -326,10 +552,42 @@ def activation_params(tensor_range, symmetric):
     return np.asarray(scale, np.float32), np.asarray(zero_point, np.int8)
 
 
-def quantize_model(source, ranges, scheme, protection=None):
-    """Return a new QDQ model and its audit record without saving files.
+def require_folded(model, placement):
+    """Reject an unprepared NPU network before reading calibration feeds."""
+    if placement == "npu":
+        from opennpu_quant.graph.folding import describe, unfolded
 
-    Original nodes, attributes and their order are kept. Three phases:
+        foldable = [row for row in unfolded(model) if row["foldable"]]
+        if foldable:
+            raise ValueError(
+                "NPU placement needs BatchNormalization and constant affine operators "
+                "folded into the adjacent Conv first. Re-export the model or fold: "
+                + describe(foldable)
+            )
+
+
+def quantization_plan(model, scheme, protection=None):
+    placement = scheme.get("placement", "independent")
+    plan = layout(
+        model,
+        scheme["scope"],
+        protection,
+        placement,
+        quantizer_sharing=scheme.get("quantizer_sharing", "legacy"),
+        fuse_activations=scheme.get("fuse_activations", placement == "npu"),
+    )
+    if scheme.get("quantizer_sharing", "legacy") == "groups":
+        from .groups import build_group_plan
+
+        plan["quantizer_groups"] = build_group_plan(model, plan, scheme)
+    return plan
+
+
+def quantize_planned(original, ranges, scheme, plan):
+    """(QDQ model, audit record) for a plan built from this inferred source.
+
+    The source stays intact and no files are written. Original nodes, attributes and
+    their order are kept. Three phases:
       1. activation Q/DQ on every planned tensor, rewiring only the planned consumer edges
       2. INT8 weights and INT32 biases of Conv / Gemm / constant MatMul as DequantizeLinear inputs
       3. reassembly of the node and initializer lists, ONNX check, structural verification
@@ -344,18 +602,34 @@ def quantize_model(source, ranges, scheme, protection=None):
         biases=[],
         bias_adjusted_channels=0,
     )
-    model = infer_model(source)
-    original = copy.deepcopy(model)
-    plan = layout(model, scheme["scope"], protection)
-    if not set(plan["tensors"]) <= set(ranges):
+    model = copy.deepcopy(original)
+    placement = scheme.get("placement", "independent")
+    if "quantizer_groups" in plan:
+        required_ranges = {g["id"] for g in plan["quantizer_groups"]["groups"]}
+    else:
+        required_ranges = set(plan["tensors"])
+    if not required_ranges <= set(ranges):
         raise ValueError("Missing calibrated tensors")
-    if any(
-        name.startswith(QDQ_PREFIX) for node in model.graph.node for name in node.output
-    ):
-        raise ValueError("Reserved namespace")
+    if "quantizer_groups" in plan:
+        from .groups import constrained_ranges
+
+        ranges = constrained_ranges(ranges, plan["quantizer_groups"])
+    reserved_names = [
+        v.name
+        for v in [*model.graph.input, *model.graph.output, *model.graph.initializer]
+    ]
+    reserved_names.extend(
+        name
+        for node in model.graph.node
+        for name in [node.name, *node.input, *node.output]
+    )
+    if any(name.startswith(QDQ_PREFIX) for name in reserved_names):
+        raise ValueError(
+            "Reserved namespace: rename model names beginning with __matrix_ before quantization"
+        )
     float_initializers = {
         initializer.name: numpy_helper.to_array(initializer)
-        for initializer in model.graph.initializer
+        for initializer in constant_initializers(model)
     }
     # The only state shared by the phases: new initializers, in the order they must be stored.
     new_initializers = []
@@ -376,7 +650,7 @@ def quantize_model(source, ranges, scheme, protection=None):
         model, graph_input_qdq, dq_before_node, qdq_after_node, new_initializers
     )
 
-    plan["raw_aliases"] = raw_aliases
+    plan = dict(plan, raw_aliases=raw_aliases)
     onnx.checker.check_model(model, full_check=True)
     audit = verify(original, model, plan, scheme)
     passthrough = sorted(
@@ -390,6 +664,24 @@ def quantize_model(source, ranges, scheme, protection=None):
         range_identity=object_hash(ranges),
         execution_policy="ORT_DISABLE_ALL; FP32 operators and INT8 QDQ lattice",
     )
+    if placement == "npu":
+        nodes = original.graph.node
+        audit["placement"] = dict(
+            kind="npu",
+            fused_activations=[
+                dict(activation=nodes[i].name, producer_output=nodes[i].input[p])
+                for i, p in plan["absorbed"]
+            ],
+            shared_encodings=dict(sorted(plan["encodings"].items())),
+        )
+    if "quantizer_groups" in plan:
+        audit["quantizer_groups"] = plan["quantizer_groups"]
+        audit["quantizer_plan_identity"] = object_hash(plan["quantizer_groups"])
+        audit["group_ranges"] = ranges
+        audit["range_identity"] = object_hash([ranges, plan["quantizer_groups"]])
+    from .bindings import record_bindings
+
+    record_bindings(model, audit)
     audit["parameter_identity"] = parameter_identity(model)
     audit["parameter_nodes"] = sorted(
         node.name
@@ -399,6 +691,36 @@ def quantize_model(source, ranges, scheme, protection=None):
     if scale_audit is not None:
         audit["scale_audit"] = scale_audit
     verify_parameters(model, audit)
+    overridable = {v.name for v in original.graph.input} & {
+        v.name for v in original.graph.initializer
+    }
+    matmul_defaults = [
+        dict(
+            node=i,
+            node_name=node.name,
+            tensor=node.input[1],
+            input_index=1,
+            quantization="per_tensor_activation",
+            reason="initializer_is_graph_input",
+        )
+        for i, node in enumerate(original.graph.node)
+        if node.op_type == "MatMul"
+        and len(node.input) > 1
+        and node.input[1] in overridable
+        and node.input[1] in qparams
+    ]
+    if matmul_defaults:
+        audit["overridable_matmul_inputs"] = matmul_defaults
+        names = ", ".join(sorted({row["tensor"] for row in matmul_defaults}))
+        warnings.warn(
+            f"MatMul initializer input(s) {names} remain runtime-overridable and "
+            "use per-tensor activation Q/DQ instead of fixed weight quantization; "
+            "accuracy may differ from legacy automatic freezing. If these are fixed "
+            "weights, remove their names from graph.input, keep their initializers, "
+            "and recalibrate. See docs/quantization.md#legacy-initializer-inputs.",
+            UserWarning,
+            stacklevel=2,
+        )
     return model, audit
 
 
@@ -426,6 +748,12 @@ def _insert_activation_qdq(
     model, plan, ranges, scheme, new_initializers, scale_audit=None
 ):
     """Phase 1. Returns (qparams, raw_aliases, qdq_after_node, graph_input_qdq)."""
+    if "quantizer_groups" in plan:
+        from .groups import insert_group_qdq
+
+        return insert_group_qdq(
+            model, plan, ranges, scheme, new_initializers, scale_audit
+        )
     nodes = model.graph.node
     # Built before any output is renamed below.
     producer_of = {
@@ -443,13 +771,16 @@ def _insert_activation_qdq(
         list
     )  # producer index -> [Q, DQ] placed right after it
     graph_input_qdq = []  # Q/DQ of graph inputs, placed first
+    # NPU placement: a tensor that shares an encoding takes it from its source's range.
+    encodings = plan.get("encodings", {})
     # plan['tensors'] is sorted; its order defines the __matrix_a<n> numbering.
     for number, name in enumerate(plan["tensors"]):
         prefix = f"{QDQ_PREFIX}a{number}"
-        scale, zero = activation_params(ranges[name], scheme["activation_symmetric"])
+        source = encodings.get(name, name)
+        scale, zero = activation_params(ranges[source], scheme["activation_symmetric"])
         if scale_audit is not None:
             scale, zero, record = activation_parameters(
-                ranges[name],
+                ranges[source],
                 scale,
                 zero,
                 scheme["activation_symmetric"],
@@ -460,6 +791,8 @@ def _insert_activation_qdq(
                 q_node=prefix + "_QuantizeLinear",
                 dq_node=prefix + "_DequantizeLinear",
             )
+            if source != name:
+                record["encoding_source"] = source
             scale_audit["activations"].append(record)
         qparams[name] = (scale, zero)
         raw_name = name
@@ -518,7 +851,23 @@ def _quantize_weights_and_biases(
         weight_name = source_node.input[1]
         if weight_name not in float_initializers:
             if node.op_type != "MatMul":
-                raise ValueError("Initializer weight required: " + node.name)
+                if any(t.name == weight_name for t in original.graph.initializer):
+                    remedy = (
+                        f"{weight_name!r} is also declared in graph.input. If it is "
+                        f"a fixed weight, remove only {weight_name!r} from graph.input, "
+                        "keep its initializer, and recalibrate."
+                    )
+                else:
+                    remedy = (
+                        f"{weight_name!r} is not stored in graph.initializer. "
+                        "For a fixed weight, materialize it as an initializer absent "
+                        "from graph.input, then recalibrate."
+                    )
+                raise ValueError(
+                    f"Immutable initializer weight required: {node.op_type} "
+                    f"{node.name!r}. {remedy} See "
+                    "docs/quantization.md#legacy-initializer-inputs."
+                )
             # Not an initializer: a dynamic MatMul (activations, handled in phase 1) or a
             # constant weight that is not an initializer, which stays FP32.
             continue
@@ -527,12 +876,19 @@ def _quantize_weights_and_biases(
             attribute.name: helper.get_attribute_value(attribute)
             for attribute in node.attribute
         }
+        if node.op_type == "MatMul" and np.issubdtype(weight.dtype, np.integer):
+            # Standard MatMul has one element type for both operands and its
+            # output. Integer shape arithmetic has no activation/weight QDQ.
+            continue
         if weight.dtype != np.float32:
             raise ValueError("FP32 weight required")
         has_bias = (
             node.op_type in ("Conv", "Gemm")
             and len(source_node.input) > 2
             and source_node.input[2] in float_initializers
+            # A constant feature input has no activation quantizer/accumulator scale.
+            # Its bias stays FP32 rather than inventing a scale or indexing a missing one.
+            and source_node.input[0] in qparams
         )
 
         if scheme["weight_per_channel"]:
@@ -830,17 +1186,13 @@ def _reassemble_graph(
     model.graph.node.extend(nodes)
     # Float weights and biases that were replaced by codes are dropped; new initializers go last.
     used = {name for node in nodes for name in node.input} | {
-        value.name for value in model.graph.output
+        value.name for value in (*model.graph.input, *model.graph.output)
     }
     retained = [
         initializer
         for initializer in model.graph.initializer
         if initializer.name in used
     ]
-    removed = {v.name for v in model.graph.initializer} - {v.name for v in retained}
-    inputs = [v for v in model.graph.input if v.name not in removed]
-    del model.graph.input[:]
-    model.graph.input.extend(inputs)
     del model.graph.initializer[:]
     model.graph.initializer.extend(retained + new_initializers)
 
@@ -851,6 +1203,10 @@ def verify(original, model, plan, scheme):
     ordinary_nodes = [
         node for node in model.graph.node if not node.name.startswith(QDQ_PREFIX)
     ]
+    from .bindings import input_contract
+
+    if input_contract(original) != input_contract(model):
+        raise ValueError("Public input contract changed during quantization")
     # 1. Original operators, domains and attributes are untouched and in the same order.
     if len(ordinary_nodes) != len(original.graph.node):
         raise ValueError("Original operators changed")
@@ -881,8 +1237,16 @@ def verify(original, model, plan, scheme):
         for node_index, position in plan["edges"]
     ):
         raise ValueError("Missing QDQ boundary")
+    # NPU placement: a fused activation reads its producer's FP32 output directly.
+    for node_index, position in plan.get("absorbed", []):
+        if (
+            ordinary_nodes[node_index].input[position]
+            != original.graph.node[node_index].input[position]
+        ):
+            raise ValueError("Fused activation input received Q/DQ")
     # 4. Coverage rows: which parameter inputs became INT8 weights / INT32 biases.
-    for row in plan["rows"]:
+    coverage = [dict(row) for row in plan["rows"]]
+    for row in coverage:
         node = ordinary_nodes[row["node"]]
         row["quantized_weight_inputs"] = [
             position
@@ -907,7 +1271,7 @@ def verify(original, model, plan, scheme):
         internal_qdq_count=0,
         protected_regions=plan["protection"],
         raw_aliases=plan.get("raw_aliases", {}),
-        operator_coverage=plan["rows"],
+        operator_coverage=coverage,
         quantized_tensors=plan["tensors"],
         operators=dict(Counter(node.op_type for node in model.graph.node)),
         parameters=parameter_rows,
@@ -969,6 +1333,10 @@ def audit_runtime(source, executed, quantization):
         raise ValueError(
             "Runtime audit requires parameter identity; regenerate the QDQ audit"
         )
+    if not quantization.get("graph_binding_identity"):
+        raise ValueError(
+            "Runtime audit requires graph binding evidence; regenerate the QDQ audit"
+        )
     original = onnx.load(source)
     from pathlib import Path
     from onnx.external_data_helper import load_external_data_for_model
@@ -981,6 +1349,10 @@ def audit_runtime(source, executed, quantization):
         if set(referenced) - set(external_data_files(source)):
             raise ValueError("Runtime introduced an unknown external weight file")
         load_external_data_for_model(runtime, str(Path(source).resolve().parent))
+    from .bindings import resolve_runtime_copies
+    from .parameters import _verify_parameters
+
+    copy_sources = resolve_runtime_copies(runtime)
     ordinary_nodes = [
         node for node in original.graph.node if not node.name.startswith(QDQ_PREFIX)
     ]
@@ -1008,7 +1380,19 @@ def audit_runtime(source, executed, quantization):
                 raise ValueError(
                     "Runtime changed protected activation boundary: " + region["kind"]
                 )
-    parameter_check = verify_parameters(runtime, quantization, runtime=True)
+    if quantization.get("graph_bindings", {}).get("version") in (1, 2):
+        # Older evidence omitted public defaults/attributes, and v1 did not
+        # record which Constant names must survive. Authenticate the saved
+        # graph against its historical evidence before using it as the
+        # reference for legitimate ORT rewrites.
+        from .bindings import record_bindings
+
+        verify_parameters(original, quantization)
+        quantization = dict(quantization)
+        record_bindings(original, quantization)
+    parameter_check = _verify_parameters(
+        runtime, quantization, runtime=True, copy_sources=copy_sources
+    )
     return dict(
         passed=True,
         internal_qdq_count=0,

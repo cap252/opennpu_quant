@@ -46,3 +46,5 @@ export:
   - labels
   - scores
   split_detector: true
+network_input_map:
+  images: /model/transform/Unsqueeze_12_output_0

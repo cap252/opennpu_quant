@@ -1,15 +1,14 @@
-"""OpenNPU workbook tables from verified evaluations, without numerical runtimes."""
+"""The opennpu_raw tables from verified evaluations, without numerical runtimes."""
 
 from pathlib import Path
 
-from ._io import atomic_json
+from ._io import atomic_json, atomic_text
 from .results import (
     RAW_FIELDS,
     normalize_formats,
     raw_export_row,
     table_text,
     tables,
-    _text,
 )
 
 TABLE_PROFILES = ("opennpu_raw",)
@@ -119,19 +118,19 @@ def build_report(records, *, profile="opennpu_raw", baselines=None):
 
 
 def write_report(report, directory, *, source=None, formats=None):
-    return _write_report(
+    return write_tables(
         report, directory, source=source, selected=normalize_formats(formats)
     )
 
 
-def _write_report(report, directory, *, source, selected, refresh_existing=False):
+def write_tables(report, directory, *, source, selected, refresh_existing=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     for group, name in (("full", "raw_data"), ("partial", "raw_data.partial")):
         if "csv" in selected or (
             refresh_existing and (directory / (name + ".csv")).is_file()
         ):
-            _text(
+            atomic_text(
                 directory / (name + ".csv"),
                 table_text(report[group], delimiter=","),
                 "utf-8-sig",
@@ -139,7 +138,7 @@ def _write_report(report, directory, *, source, selected, refresh_existing=False
         if "tsv" in selected or (
             refresh_existing and (directory / (name + ".tsv")).is_file()
         ):
-            _text(directory / (name + ".tsv"), table_text(report[group]), "utf-8")
+            atomic_text(directory / (name + ".tsv"), table_text(report[group]), "utf-8")
     metadata = dict(report["metadata"], source=source or {})
     atomic_json(directory / "raw_data.metadata.json", metadata)
     return metadata["counts"]

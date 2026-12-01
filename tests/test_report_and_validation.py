@@ -209,7 +209,7 @@ class ReportPolicyTests(unittest.TestCase):
             self.assertFalse((root / "summary.json").exists())
 
 
-class ValidationFixTests(unittest.TestCase):
+class ValidationGuardTests(unittest.TestCase):
     def test_top5_checks_strict_success_and_exception_paths(self):
         from opennpu_quant.export.finalize import framework_compare
         from opennpu_quant.models.spec import ModelSpec
@@ -332,7 +332,7 @@ print(json.dumps(dict(success=result.wasSuccessful(), skipped=len(result.skipped
         )
 
     @unittest.skipUnless(
-        importlib.util.find_spec("pycocotools"), "Optional COCO dependency"
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
     )
     def test_real_coco_details_reach_evaluation_result(self):
         from opennpu_quant import evaluate, EvaluationSample, OrtConfig

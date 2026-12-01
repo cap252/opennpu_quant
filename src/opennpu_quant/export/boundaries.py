@@ -3,6 +3,7 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 from ..graph.partition import extract
+from ..graph.model import constant_initializers
 from .._io import object_hash
 
 
@@ -211,9 +212,11 @@ def materialize_tensor_constants(model):
 def fold_constant_floors(model):
     """Evaluate only initializer/Constant Floor inputs; never alter feature Floor."""
     result = copy.deepcopy(model)
-    values = {t.name: numpy_helper.to_array(t) for t in result.graph.initializer}
+    values = {t.name: numpy_helper.to_array(t) for t in constant_initializers(result)}
     changes = []
     for node in result.graph.node:
+        if node.domain not in ("", "ai.onnx"):
+            continue
         if (
             node.op_type == "Constant"
             and len(node.attribute) == 1

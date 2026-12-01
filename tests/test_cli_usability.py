@@ -1,5 +1,6 @@
-"""User-facing help and input errors without changing valid execution contracts."""
+"""CLI help, input error messages and output streams."""
 
+import importlib.util
 import contextlib
 import copy
 import io
@@ -544,10 +545,12 @@ print(json.dumps(dict(codes=codes, numerical_modules=sorted(
         quantized = quantize(model, feeds)
         for bad in (list(feeds()), tuple(feeds()), iter(feeds())):
             with self.subTest(kind=type(bad).__name__):
-                for call in (
-                    lambda: calibrate(model, bad),
-                    lambda: apply_adaround(model, quantized, bad),
+                for needs_torch, call in (
+                    (False, lambda: calibrate(model, bad)),
+                    (True, lambda: apply_adaround(model, quantized, bad)),
                 ):
+                    if needs_torch and not importlib.util.find_spec("torch"):
+                        self.skipTest("Torch is not installed")
                     with self.assertRaises(TypeError) as caught:
                         call()
                     message = str(caught.exception)

@@ -1,5 +1,6 @@
 """Model catalog, export, cache, decoder, quantization and metric contracts."""
 
+import importlib.util
 import contextlib
 import copy
 import io
@@ -40,9 +41,12 @@ class Cnn30Tests(unittest.TestCase):
             self.assertEqual(64, len(recipe["source"]["sha256"]))
             if "repo" in recipe["source"]:
                 self.assertRegex(recipe["source"]["commit"], "^[0-9a-f]{40}$")
+            if "preprocess" in recipe["graphs"]:
+                # A folder without model.json takes the network input from this map.
+                self.assertIn("network_input_map", recipe, name)
 
     def test_presets_resolve_selected_percentiles(self):
-        from opennpu_quant.configuration import scheme_for, scheme_for_condition
+        from opennpu_quant.configuration import scheme_for_condition
 
         core = load_config("core10")
         cnn = load_config("cnn30")
@@ -56,7 +60,8 @@ class Cnn30Tests(unittest.TestCase):
         for model, condition, percentile in (
             ("resnet18", "sym_pot_rtn", 99.99),
             ("inception_v3", "pot_rtn", 99.99),
-            ("yolov5s", "float_adaround", 99.999),
+            # AdaRound uses the percentile of its RTN condition, as in the archives.
+            ("yolov5s", "float_adaround", 99.99),
         ):
             self.assertEqual(
                 percentile, scheme_for_condition(cnn, model, condition).percentile
@@ -65,14 +70,17 @@ class Cnn30Tests(unittest.TestCase):
         config["percentiles"] = {"resnet18": {"pot": 99.9}}
         for scheme in config["schemes"].values():
             scheme["percentile"] = "recorded"
-        self.assertEqual(99.9, scheme_for(config, "resnet18", "pot").percentile)
+        # A family key overrides the recorded condition values for that model only.
+        for condition in ("pot_rtn", "pot_adaround"):
+            self.assertEqual(
+                99.9, scheme_for_condition(config, "resnet18", condition).percentile
+            )
         self.assertEqual(
-            99.999,
-            scheme_for(config, "resnet18", "float").percentile,
+            99.999, scheme_for_condition(config, "resnet18", "float_rtn").percentile
         )
         config["schemes"]["pot"]["weight_granularity"] = "per_tensor"
         with self.assertRaisesRegex(ValueError, "percentiles.resnet50.pot"):
-            scheme_for(config, "resnet50", "pot")
+            scheme_for_condition(config, "resnet50", "pot_rtn")
 
     def test_packaged_resources_carry_no_gpu_uuids(self):
         from importlib.resources import files
@@ -173,6 +181,14 @@ class Cnn30Tests(unittest.TestCase):
                 _assert_parity(a, invalid, config, "test")
         with self.assertRaises(ValueError):
             AdaroundConfig(validation="ignored")
+        # A sum of large terms can end near zero, where FP32 summation order shows: the
+        # largest output sets the tolerance, so this passes and a layout error does not.
+        expected = np.array([500.0, 0.0, -300.0], np.float32)
+        noisy = expected + np.array([0.0, 3e-4, -2e-4], np.float32)
+        self.assertIsNone(_assert_parity(noisy, expected, AdaroundConfig(), "sum"))
+        shifted = expected + np.array([0.0, 0.2, 0.0], np.float32)
+        with self.assertRaisesRegex(ValueError, "parity failed"):
+            _assert_parity(shifted, expected, AdaroundConfig(), "layout")
 
     def test_variable_cache_reuse_relocation_and_tamper(self):
         from opennpu_quant.data.variable_cache import prepare_variable_feed_cache
@@ -204,22 +220,7 @@ class Cnn30Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(cache())
 
-    def test_fixed_upsample_preserves_original_framework_output(self):
-        import torch
-        from opennpu_quant.export.extended_torch import fixed_nearest_upsample
-
-        model = torch.nn.Upsample(
-            scale_factor=2, mode="nearest", recompute_scale_factor=True
-        )
-        feeds = [{"images": np.arange(18, dtype=np.float32).reshape(1, 1, 3, 6)}]
-        rewritten = fixed_nearest_upsample(model, feeds)
-        self.assertTrue(model.recompute_scale_factor)
-        self.assertFalse(rewritten.recompute_scale_factor)
-        np.testing.assert_array_equal(
-            model(torch.from_numpy(feeds[0]["images"])).numpy(),
-            rewritten(torch.from_numpy(feeds[0]["images"])).numpy(),
-        )
-
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_warm_face_grid_exports_for_other_resolutions(self):
         import torch
         from opennpu_quant.export.extended_torch import dynamic_face_grids
@@ -284,20 +285,33 @@ class Cnn30Tests(unittest.TestCase):
 
         # The short edge is 304.64 pixels: flooring before stride rounding would
         # incorrectly select 320 instead of 352, and odd padding needs halves.
-        cfg = ModelSpec.load("yolov5s_seg").recipe["preprocess"]
+        cfg = dict(
+            kind="letterbox_dynamic",
+            size=640,
+            stride=32,
+            pad_value=114,
+            rectangular=True,
+        )
         feed, meta = preprocess(Image.new("RGB", (1000, 476)), cfg, "NCHW")
         self.assertEqual((1, 3, 352, 672), feed.shape)
         self.assertEqual([16.0, 24.0], meta["pad"])
         self.assertEqual([304 / 476, 304 / 476], meta["scale"])
         _, meta = preprocess(Image.new("RGB", (1000, 477)), cfg, "NCHW")
         self.assertEqual([16.0, 23.5], meta["pad"])
-        cfg = ModelSpec.load("yolov7_face").recipe["preprocess"]
+        cfg = dict(
+            kind="letterbox_dynamic",
+            size=640,
+            stride=32,
+            pad_value=114,
+            rectangular=False,
+        )
         _, meta = preprocess(Image.new("RGB", (1000, 479)), cfg, "NCHW")
         expected = np.array([[20, 30, 100, 120]], np.float32)
         boxes = np.array([[20, 30, 120, 150]], np.float32) * 0.64
         boxes += np.tile(meta["pad"], 2)
         np.testing.assert_allclose(restore_boxes(boxes, meta), expected, atol=1e-5)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_depth_to_space_qdq_audit_and_adaround(self):
         from opennpu_quant import (
             calibrate,
@@ -391,6 +405,9 @@ class Cnn30Tests(unittest.TestCase):
             inputs = {v.name: {**feed, **result}[v.name] for v in post.graph.input}
             compare(outputs(model, [feed])[0], outputs(post, [inputs])[0])
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
+    )
     def test_coco_perfect_mask(self):
         from opennpu_quant.evaluation.coco import CocoMetric
         from pycocotools import mask
@@ -431,6 +448,9 @@ class Cnn30Tests(unittest.TestCase):
                 values = metric.finalize()
             self.assertAlmostEqual(1, values["AP"])
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("pycocotools"), "pycocotools is not installed"
+    )
     def test_mask_metric_uses_mask_area_for_false_positive_ranges(self):
         from opennpu_quant.evaluation.coco import CocoMetric
         from pycocotools import mask
@@ -507,6 +527,7 @@ class Cnn30Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Bias scale must equal"):
             verify_parameters(result.model, audit)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_dynamic_window_replays_overflowing_sample_with_and_without_cache(self):
         import torch
 
@@ -547,7 +568,7 @@ class Cnn30Tests(unittest.TestCase):
         )
         runs = []
         for cache in (None, ActivationCacheConfig(host_bytes=1024)):
-            with adaround._torch_policy(torch, cfg, "cpu"):
+            with adaround._torch_policy(torch, "cpu"):
                 codes, details = adaround._fit_layer(
                     row,
                     model,
@@ -565,6 +586,7 @@ class Cnn30Tests(unittest.TestCase):
             runs.append(codes)
         np.testing.assert_array_equal(*runs)
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Torch is not installed")
     def test_reclaims_only_sufficient_unused_cuda_reservations(self):
         pair = (np.ones(2, np.float32), np.ones(2, np.float32))
         cache = LayerActivationCache(

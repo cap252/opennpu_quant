@@ -16,13 +16,10 @@ Hash checks establish the identity and integrity of models, inputs and saved fil
 
 ## Known limitations
 
+- Fixed input dimensions apply to five models. Four of them, all but YOLOX, also change their preprocessing, which can change FP32 and INT8 accuracy. Compare FP32 and INT8 under the same input policy ([Fixed-input models](model-reference.md#fixed-input-models)).
 - [Export checks](models-and-data.md#export-fp32-onnx) record finite framework differences in both validation modes. Export success does not establish numerical agreement or accuracy.
+- `placement: npu` shares encodings through movement operators and eligible Concat inputs. Unless `fuse_activations: true` is set, it keeps Q/DQ between producers and their activations ([Q/DQ placement](quantization.md#qdq-placement)). It is not checked against a specific NPU compiler, which can fuse activations or requantize in other places, so accuracy measured on the QDQ graph is not a measurement on the device.
 - AdaRound compares Torch and ONNX Runtime layer outputs. `strict` stops on tolerance violations, while `functional` records finite differences.
 - Matching CUDA package versions does not guarantee bitwise-equal results.
 - LFW face alignment depends on the OpenBLAS kernel used during preparation, so the same source images can produce slightly different crops and LFW accuracy on another CPU ([Reproduce LFW alignment](models-and-data.md#reproduce-lfw-alignment)). LFW scoring also normalizes embeddings with BLAS, so pair distances can differ in their last bits between CPUs.
 - FP32 accuracy follows each model's packaged evaluation and can differ from published numbers. Known differences in the evaluation conditions are listed under [Notes on specific models](model-reference.md#notes-on-specific-models).
-- Some original measurements lack raw tensors or a compatible prediction stream. Matching metrics alone do not establish raw-output or prediction agreement.
-
-## Repository tests
-
-The [development checks](../tests/README.md) use small models and temporary datasets. They cover the CLI, QDQ construction, caching, resume, evaluation and the 15-column reports without any external assets. Measuring real-model accuracy requires the datasets and models described in the other guides.

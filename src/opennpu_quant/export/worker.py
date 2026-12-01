@@ -2,7 +2,7 @@ from pathlib import Path
 import argparse, tempfile, sys
 from .._io import atomic_json, sha256, now
 from .._locking import RunLock
-from ..models.spec import ModelSpec
+from ..models.spec import ModelSpec, recipe_files
 from ..models.preprocess import preprocess
 from .fixtures import synthetic_image
 from .torch_models import checkpoint, checkout
@@ -40,6 +40,11 @@ def main():
             else None
         )
         shape = recipe["input"]["shape"]
+        # A fixed recipe input is folded after a dynamic trace. Only a dynamic released
+        # graph needs fixtures of distinct shapes.
+        dynamic = recipe["export"].get("dynamic_spatial") and not all(
+            type(d) is int for d in shape
+        )
         size = recipe["export"].get("fixture_size") or (
             shape[2] if recipe["input"]["layout"] == "NCHW" else shape[1]
         )
@@ -76,7 +81,7 @@ def main():
             value, _ = preprocess(
                 image, recipe["preprocess"], recipe["input"]["layout"]
             )
-            if recipe["name"] == "yolox" and index:
+            if recipe["name"] == "yolox" and index and dynamic:
                 import numpy as np
 
                 # Runtime padding stays square. Also exercise the released graph's
@@ -84,7 +89,7 @@ def main():
                 value = np.ascontiguousarray(value[:, :, :h, :w])
             feeds.append({"images": value})
             images.append(image)
-        if recipe["export"].get("dynamic_spatial"):
+        if dynamic:
             shapes = {feed["images"].shape for feed in feeds}
             if len(shapes) != len(feeds):
                 raise ValueError(
@@ -111,7 +116,7 @@ def main():
                 from .._io import read_json
 
                 result["independent_protocol"] = read_json(protocol)
-            for name in recipe["graphs"].values():
+            for name in recipe_files(recipe):
                 (Path(scratch) / name).replace(destination / name)
         from ..envcheck import info
 
@@ -123,8 +128,7 @@ def main():
                 source=recipe["source"],
                 checkpoint_sha256=sha256(weight),
                 files={
-                    name: sha256(destination / name)
-                    for name in recipe["graphs"].values()
+                    name: sha256(destination / name) for name in recipe_files(recipe)
                 },
                 network_input_map=result["network_input_map"],
                 network_outputs=result["network_outputs"],

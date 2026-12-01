@@ -168,6 +168,29 @@ class RangeTests(unittest.TestCase):
             ),
         )
 
+    def test_percentile_keeps_the_observed_range_when_one_bin_inverts_the_cutoffs(self):
+        cfg = CalibrationConfig.percentile(99.99, histogram_bins=256)
+        values = np.array([1.0, 1.0001], np.float32)
+        ranges = {"x": dict(lowest=float(values.min()), highest=float(values.max()))}
+        hist = FixedHistograms(ranges, cfg.histogram_bins)
+        hist.add("x", values)
+        selected = select_ranges(hist, ranges, config=cfg, activation_symmetric=False)
+        self.assertEqual(selected, ranges)
+        # An outlier in a second bin still falls outside the selected percentile.
+        values = np.append(np.full(1000, 0.1, np.float32), np.float32(7))
+        ranges = {"x": dict(lowest=float(values.min()), highest=float(values.max()))}
+        hist = FixedHistograms(ranges, 256)
+        hist.add("x", values)
+        for symmetric in (True, False):
+            selected = select_ranges(
+                hist,
+                ranges,
+                config=CalibrationConfig.percentile(99, histogram_bins=256),
+                activation_symmetric=symmetric,
+            )["x"]
+            self.assertLessEqual(selected["lowest"], selected["highest"])
+            self.assertLess(selected["highest"], 0.2)
+
     def test_empty_statistics_and_invalid_config(self):
         hist, ranges = self.histograms()
         cfg = CalibrationConfig.percentile(99.9, histogram_bins=256)
